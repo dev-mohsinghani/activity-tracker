@@ -85,31 +85,15 @@ const STATES = {
 // Firebase, faked: what the renderer imports from firebase.js.
 const FAKE_FIREBASE = `
 const S = () => globalThis.__scenario;
-const db = (globalThis.__db ||= { n: 0, sessions: {}, manual: [] });
 export async function loginUser() {}
 export async function logoutUser() {}
 export function onAuthChange(cb) {
   setTimeout(() => cb(S().signedOut ? null : { uid: "u1", email: S().user.toLowerCase() + "@example.com", displayName: S().user, metadata: {}, getIdToken: async () => "token" }), 0);
   return () => {};
 }
-export async function saveScreenshot() {}
-export async function createSession(userId) { const id = "s" + ++db.n; db.sessions[id] = { status: "active" }; return id; }
-export async function saveSessionTask() {}
-export async function endSession(id, duration, idleTime, endTime, startTime) { Object.assign(db.sessions[id], { status: "ended", duration, idleTime, endTime, startTime }); }
-export async function updateUserStatus() {}
-export async function getTodaySessionsSummary() {
-  const list = S().endedSessions.map((e) => ({ id: e.id, startTime: new Date(e.start), endTime: new Date(S().endedAt && e === S().endedSessions.at(-1) ? S().endedAtMs : e.start + e.minutes * 60000), endedSecondsForToday: e.minutes * 60, idleSecondsForToday: 0, status: "ended",
-    segments: [{ k: "a", s: e.start, e: e.start + e.minutes * 60000 }] }));
-  return { totalEndedSeconds: list.reduce((s, x) => s + x.endedSecondsForToday, 0), totalIdleSeconds: 0, sessions: list };
-}
+export async function endOldSession() {}
 export const TRACKER_SETTINGS_DEFAULTS = Object.freeze({ manualTimeAllowed: false, screenshotIntervalMin: 10, idleThresholdMin: 15 });
 export function watchTrackerSettings(uid, cb) { setTimeout(() => cb({ manualTimeAllowed: S().manualAllowed, screenshotIntervalMin: 30, idleThresholdMin: 15 }), 0); return () => {}; }
-export async function getManualTimeForDay() { return S().manualEntries.map((m) => ({ ...m, start: new Date(m.start), end: new Date(m.end) })); }
-export async function addManualTime(uid, e) { return "m" + ++db.n; }
-export async function deleteManualTime() {}
-export async function saveSessionSegments() {}
-export async function saveSessionHeartbeat() {}
-export function watchRemovedTimeForDay(uid, date, cb) { cb(0); return () => {}; }
 `;
 
 const PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGNkYGD4z8DAwMDEAAMAKQcCAc0u5bUAAAAASUVORK5CYII=";
@@ -123,10 +107,14 @@ async function openMine(browser, name) {
   const startMs = sc.start ? at(sc.date, sc.start) : at(sc.date, sc.now || "09:00");
   await page.clock.install({ time: sc.loginAt ? at(sc.date, sc.loginAt) : startMs });
   sc.manualEntries = sc.manual.map((m) => ({ id: m.note, start: at(sc.date, m.from), end: at(sc.date, m.to), minutes: (at(sc.date, m.to) - at(sc.date, m.from)) / MIN, note: m.t ? m.note : m.note, t: m.t || null }));
+  // Today as the portal has it when the tracker opens, and the last End here.
+  const worked = sc.endedSessions.reduce((n, e) => n + e.minutes, 0);
+  sc.week = { ...sc.week, todayManual: sc.manualEntries.map((m) => ({ ...m, start: new Date(m.start).toISOString(), end: new Date(m.end).toISOString() })), days: sc.week.days.map((d) => (d.today ? { ...d, active: worked } : d)) };
   if (sc.endedAt) sc.endedAtMs = at(sc.date, sc.endedAt);
   await page.addInitScript(({ sc, tickets, png }) => {
     globalThis.__scenario = sc;
-    const store = new Map();
+    const store = new Map(sc.endedAtMs ? [["work", { v: 1, uid: "u1", status: "stopped", endedAt: sc.endedAtMs }]] : []);
+    const unsent = { waiting: 0, pieces: [], refused: [], pictures: 0 };
     let updateCb = null;
     window.__fireUpdate = (v) => updateCb?.({ status: "downloaded", detail: v });
     window.__perm = { screenRecording: true, accessibility: true };
@@ -146,7 +134,13 @@ async function openMine(browser, name) {
       getAppVersion: async () => "1.0.12",
       getLinearTickets: async () => (window.__linearFail ? { ok: false, code: "linear_unavailable", message: "down" } : { ok: true, tickets, fetchedAt: new Date().toISOString() }),
       getTrackerWeek: async () => ({ ok: true, week: sc.week }),
-      sendTrackerEvent: async () => ({ ok: true, sent: true }),
+      portalTime: async () => ({ ok: true, diff: 0 }),
+      uptimeSeconds: () => Date.now() / 1000,
+      queueAdd: async () => unsent,
+      queueStatus: async () => unsent,
+      queueChecked: async () => {},
+      pictureAdd: async () => unsent,
+      sendUnsent: async () => ({ ok: true, code: "", covered: 0, life: Date.now(), days: {}, unsent }),
       showNotification: async () => {},
       logEvent: async () => {},
       checkPermissions: async () => ({ ...window.__perm }),
@@ -156,19 +150,17 @@ async function openMine(browser, name) {
       openLogFile: async () => {},
       quitAndInstall: async () => true,
       checkForUpdates: async () => null,
-      uploadScreenshot: async () => ({}),
       onUpdateStatus: (cb) => (updateCb = cb),
-      onDiagnostic() {}, onAppClosing() {}, onPowerEvent() {},
+      onDiagnostic() {}, onPowerEvent() {}, onQuitAsked() {}, onWindowHidden() {},
       on() { return () => {}; },
       invoke: async () => null,
-      notifyAppClosingDone() {},
+      quitReady() {},
       getLastError: async () => null,
     };
   }, { sc, tickets: TICKETS, png: PNG });
   await page.route("https://tracker.local/**", async (route) => {
     const rel = new URL(route.request().url()).pathname.slice(1) || "index.html";
     if (rel === "firebase.js") return route.fulfill({ body: FAKE_FIREBASE, contentType: "text/javascript" });
-    if (rel === "screenshotStorage.js") return route.fulfill({ body: "export async function uploadScreenshot() { return {}; }", contentType: "text/javascript" });
     const file = path.join(ROOT, rel);
     if (!fs.existsSync(file)) return route.fulfill({ status: 404, body: "" });
     const type = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".png": "image/png" }[path.extname(file)] || "application/octet-stream";

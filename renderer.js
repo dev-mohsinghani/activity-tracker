@@ -113,11 +113,11 @@ let sending = null;
 let sendAgain = false;
 let retries = 0;
 let retryTimer = null;
-let sendFailed = false;
+let sendFailed = ""; // why the last try didn't work: "offline", "error", …
 let lastLifeMs = 0; // when the portal last heard that this timer runs
 
-// The portal's numbers for today, from its last answer: { date, active, end,
-// covered }, in ms. `covered`: how far this computer's work is in them.
+// The portal's numbers for today, from its last answer: { uid, date, active,
+// covered, atMs }. `covered`: how far this computer's work is in them.
 let portalDay = null;
 
 const addToQueue = (items) => {
@@ -159,7 +159,7 @@ function sendUnsent({ alive = null } = {}) {
     .then((result) => {
       sending = null;
       clearTimeout(retryTimer);
-      sendFailed = !result.ok;
+      sendFailed = result.ok ? "" : result.code || "error";
       if (result.ok) {
         retries = 0;
         if (sendAgain) {
@@ -376,7 +376,7 @@ function renderSync() {
   const waiting = unsent.waiting + unsent.pictures;
   const [text, color, title] = banners.permission
     ? ["Not saving", "#fbbf24", "Screen recording is off"]
-    : banners.offline
+    : banners.offline || (waiting && sendFailed === "offline") // also with Wi-Fi but no internet
       ? ["Offline", "#a1a1aa", "Saved on this computer"]
       : waiting
         ? ["Sending", "#a1a1aa", sendFailed ? "Saved on this computer. Trying again soon." : "Saved on this computer"]
@@ -1077,6 +1077,8 @@ onAuthChange(async (user) => {
     clearTimeout(retryTimer);
     work = null;
     portalDay = null;
+    lastLifeMs = 0;
+    sendFailed = "";
     unsent = { waiting: 0, pieces: [], pictures: 0, refused: [] };
     refusedRead = 0;
     setBanner("refused", null);

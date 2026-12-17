@@ -483,6 +483,17 @@ test("C: a whole day without internet: nothing is lost, and all of it arrives", 
   assert.equal(app.text("today-total-time"), "2h");
 });
 
+test("C: Wi-Fi without internet still says Offline", async () => {
+  const app = await begin(at(15, 9));
+  fb.offline = true; // nothing tells the window
+  await pick(TICKETS[1]);
+  await settle();
+  assert.equal(app.text("sync-text"), "Offline");
+  fb.offline = false;
+  await advance(1 * MIN, { working: true });
+  assert.equal(app.text("sync-text"), "Synced");
+});
+
 test("C: shut down offline, opened offline, then online: both days are right", async () => {
   await begin(at(15, 9), { offline: true });
   await advance(3 * H, { working: true });
@@ -991,4 +1002,27 @@ test("O: 'Pick a ticket instead' keeps the running note until a ticket is picked
   await app.click("end-btn");
   await app.click("logout-btn");
   assert.equal(fb.store.get("todayNotes"), undefined);
+});
+
+// ─── W: the portal's week when the app opens ────────────────────────────────
+
+test("W: today's time from another computer and today's manual time are there when the app opens", async () => {
+  reset({ autoPick: false, settings: { manualTimeAllowed: true } });
+  const ms = at(22, 15);
+  fb.week = {
+    today: key(ms), mon: key(ms), required: true, weeklyHours: 40, usualStartMin: null,
+    days: [{ date: key(ms), label: "Tue", today: true, future: false, minutes: 150, active: 120, manual: 30, goal: 480, off: false }],
+    todayManual: [{ id: "m1", start: new Date(at(22, 10)).toISOString(), end: new Date(at(22, 10, 30)).toISOString(), minutes: 30, note: "call" }],
+  };
+  fb.lastInputMs = ms;
+  const app = await launch(ms);
+  assert.equal(app.text("today-total-time"), "2h");
+  assert.equal(app.text("today-manual-time"), "30m");
+  await pick(TICKETS[0]);
+  await app.click("start-btn");
+  fb.week = null;
+  await advance(5 * MIN, { working: true });
+  // The portal in this test doesn't know the other computer, so its answer is
+  // only this one's; the real one adds both.
+  assert.equal(app.state().status, "running");
 });
