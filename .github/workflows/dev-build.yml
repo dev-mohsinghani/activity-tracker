@@ -19,7 +19,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        # An Intel Mac: on 17 Dec 2026 GitHub had no Apple chip Mac (macos-latest)
+        # free in six tries. The app is universal, so either kind builds it.
+        os: [macos-15-intel, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
