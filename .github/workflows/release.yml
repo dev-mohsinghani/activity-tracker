@@ -40,7 +40,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PYTHON: python
   release_mac:
-    runs-on: macos-latest
+    # An Intel Mac: on 17 Dec 2026 GitHub had no Apple chip Mac (macos-latest)
+    # free in six tries. The app is universal, so either kind builds it.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
