@@ -1,67 +1,44 @@
-// Replays real tracker scenarios against the actual renderer.js with Firebase,
-// the DOM and the Electron bridge faked, on a mocked clock. Run: npm test
+// Real days of work against the actual renderer.js, with Firebase, the window
+// and the portal faked, on a moved clock. The queue (eventQueue.js) and the
+// waiting screenshots (pictureStore.js) are the real ones, on a temporary disk.
+// Run: npm test
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { createPortal } from "./portalStub.mjs";
+const require = createRequire(import.meta.url);
+const { EventQueue } = require("../eventQueue.js");
+const { PictureStore } = require("../pictureStore.js");
 
 const H = 3600e3;
 const MIN = 60e3;
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tracker-test-"));
 const rendererSrc = fs.readFileSync(new URL("../renderer.js", import.meta.url), "utf8");
 
-// Fake firebase.js: sessions live in globalThis.__fb.sessions. An op named in
-// fb.hold waits until the test releases it, to model a slow Firestore call.
 fs.writeFileSync(path.join(dir, "firebase.js"), `
 const fb = () => globalThis.__fb;
-const gate = async (op) => { while (fb().hold.has(op)) await new Promise((r) => setImmediate(r)); };
 export async function loginUser() {}
-export async function logoutUser() {}
+export async function logoutUser() { fb().signedOut = true; await fb().authCb(null); }
 export function onAuthChange(cb) { fb().authCb = cb; return () => {}; }
-export async function saveScreenshot(...args) { (fb().saved ||= []).push(args); }
-export async function createSession(userId, meta = {}) {
-  const id = "s" + ++fb().n;
-  fb().sessions[id] = { userId, status: "active", startTime: new Date() };
-  if (meta.deviceId) fb().sessions[id].deviceId = meta.deviceId;
-  if (meta.appVersion) fb().sessions[id].appVersion = meta.appVersion;
-  if (meta.task?.id) Object.assign(fb().sessions[id], { taskId: meta.task.id, tasks: { [meta.task.id]: meta.task.snapshot } });
-  await gate("createSession");
-  return id;
+export function endOldSession(id, data) {
+  if (fb().offline) return new Promise(() => {}); // Firestore waits for the internet
+  fb().ended = { id, ...data };
+  return Promise.resolve();
 }
-export async function saveSessionTask(id, taskId, snapshot, segments) {
-  (fb().taskWrites ||= []).push({ id, taskId, at: Date.now() });
-  const s = fb().sessions[id];
-  if (!s) return;
-  s.tasks = { ...(s.tasks || {}), [taskId]: snapshot };
-  s.taskId = taskId;
-  if (Array.isArray(segments)) s.segments = segments;
-}
-export async function endSession(id, duration, idleTime, endTime, startTime, segments) {
-  await gate("endSession");
-  Object.assign(fb().sessions[id], { duration, idleTime, endTime, startTime, status: "ended", ...(segments ? { segments } : {}) });
-}
-export async function updateUserStatus(id, status) { if (fb().sessions[id]) fb().sessions[id].status = status; }
-export async function getTodaySessionsSummary() { return { totalEndedSeconds: 0, totalIdleSeconds: 0, sessions: [] }; }
 export const TRACKER_SETTINGS_DEFAULTS = Object.freeze({ manualTimeAllowed: false, screenshotIntervalMin: 10, idleThresholdMin: 15 });
-export function watchTrackerSettings(userId, onChange) { onChange({ ...TRACKER_SETTINGS_DEFAULTS, ...(fb().settings || {}) }); return () => {}; }
-export async function getManualTimeForDay() { return []; }
-export async function addManualTime() { if (fb().failManual) throw new Error("offline"); return "m" + ++fb().n; }
-export async function deleteManualTime() { if (fb().failManual) throw new Error("offline"); }
-export async function saveSessionSegments(id, segments) { if (fb().sessions[id]) fb().sessions[id].segments = segments; }
-export async function saveSessionHeartbeat(id, segments) {
-  (fb().beats ||= []).push({ id, at: Date.now() });
-  if (fb().sessions[id]) Object.assign(fb().sessions[id], { lastSeenAt: Date.now(), segments });
+export function watchTrackerSettings(userId, onChange) {
+  fb().settingsCb = onChange;
+  if (!fb().offline) onChange({ ...TRACKER_SETTINGS_DEFAULTS, ...(fb().settings || {}) });
+  return () => {};
 }
-export function watchRemovedTimeForDay(userId, date, onChange) { fb().removedCb = onChange; onChange(fb().removedMs || 0); return () => {}; }
 `);
-fs.writeFileSync(path.join(dir, "screenshotStorage.js"), "export async function uploadScreenshot() { return {}; }");
-fs.copyFileSync(new URL("../manualOverride.js", import.meta.url), path.join(dir, "manualOverride.js"));
-fs.copyFileSync(new URL("../targets.js", import.meta.url), path.join(dir, "targets.js"));
-fs.copyFileSync(new URL("../config.js", import.meta.url), path.join(dir, "config.js"));
-fs.copyFileSync(new URL("../flavor.js", import.meta.url), path.join(dir, "flavor.js"));
-fs.copyFileSync(new URL("../tickets.js", import.meta.url), path.join(dir, "tickets.js"));
+for (const f of ["manualOverride.js", "targets.js", "config.js", "flavor.js", "tickets.js", "workLog.js"]) {
+  fs.copyFileSync(new URL(`../${f}`, import.meta.url), path.join(dir, f));
+}
 // Fake ticket menu: the test picks through fb.picker.onPick and sees what
 // the menu would draw in fb.pickerState.
 fs.writeFileSync(path.join(dir, "ticketPicker.js"), `
@@ -79,7 +56,8 @@ export function createTicketPicker(opts) {
 console.log = () => {};
 // Images "load" straight away.
 globalThis.Image = class { set src(_) { setImmediate(() => this.onload?.()); } };
-console.error = () => {};
+const errors = [];
+console.error = (...a) => /no screens in test/.test(a.map((x) => x?.message || x).join(" ")) || errors.push(a.map((x) => x?.stack || String(x)).join(" "));
 globalThis.requestAnimationFrame = () => {};
 
 const flush = async (n = 10) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
@@ -93,11 +71,11 @@ const TICKETS = [
   ticket("iss-218", "INC-218", "Weekly hours: person week panel", "In Progress", "started", "inProgress"),
   ticket("iss-215", "INC-215", "Attendance export to CSV", "Todo", "unstarted", "upNext"),
 ];
-const pick = async (t) => { fb.picker.onPick(t); await flush(30); };
+const pick = async (t) => { fb.picker.onPick(t); await settle(); };
 // The note box: switch to it, type, "Add note" (or "Save"), "Edit", "Cancel".
-const noteMode = async (on = true) => { fb.picker.onNoteMode(on); await flush(30); };
+const noteMode = async (on = true) => { fb.picker.onNoteMode(on); await settle(); };
 const typeNote = async (text) => { fb.picker.onNoteInput(text); await flush(5); };
-const addNote = async (text) => { fb.picker.onNoteInput(text); fb.picker.onNoteSubmit(text); await flush(30); };
+const addNote = async (text) => { fb.picker.onNoteInput(text); fb.picker.onNoteSubmit(text); await settle(); };
 const editNote = async () => { fb.picker.onNoteEdit(); await flush(5); };
 const cancelNote = async () => { fb.picker.onNoteCancel(); await flush(5); };
 const newNote = async () => { fb.picker.onNoteNew(); await flush(5); };
@@ -106,78 +84,142 @@ const pickNote = async (title) => {
   const row = (fb.pickerState.notes || []).find((n) => n.title === title);
   assert.ok(row, `"${title}" is in today's notes`);
   fb.picker.onPick(row);
-  await flush(30);
+  await settle();
 };
 let launches = 0;
 let fb;
 
-function fakeElement() {
+function fakeElement(id) {
+  const classes = new Set();
   return {
-    handlers: {}, style: {}, textContent: "", innerHTML: "", value: "", disabled: false, hidden: false,
-    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    id, handlers: {}, style: {}, textContent: "", innerHTML: "", value: "", title: "", disabled: false, hidden: false, children: [],
+    classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)), contains: (c) => classes.has(c) },
     addEventListener(type, fn) { this.handlers[type] = fn; },
-    appendChild() {}, remove() {}, append() {}, replaceChildren() {}, setAttribute() {},
+    appendChild() {}, remove() {}, append(...x) { this.children.push(...x); }, replaceChildren(...x) { this.children = x; }, setAttribute() {},
     reset() {}, focus() {},
     querySelector() { return fakeElement(); }, closest() { return null; },
     // Enough of a canvas for a screenshot to be "encoded".
     getContext: () => ({ drawImage() {} }),
-    toBlob: (cb) => cb({ size: 1 }),
+    toBlob: (cb) => cb({ size: 1, arrayBuffer: async () => new ArrayBuffer(4) }),
   };
 }
 
-// Starts a fresh app process: new DOM, new renderer module, same disk store.
-async function launch(atMs) {
+// The computer's clock may be wrong: real time is Date.now() + fb.clockWrongMs.
+const realNow = () => Date.now() + (fb.clockWrongMs || 0);
+const todayKey = () => new Date(realNow() + 5 * H).toISOString().slice(0, 10);
+
+// Starts a fresh app process: new DOM, new renderer module, same disk.
+async function launch(atMs, { uid = "u1" } = {}) {
   mock.timers.reset();
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: atMs });
+  fb.run = (fb.run || 0) + 1;
+  const run = fb.run;
+  fb.signedOut = false;
   const els = {};
   globalThis.document = {
-    getElementById: (id) => (els[id] ??= fakeElement()),
+    getElementById: (id) => (els[id] ??= fakeElement(id)),
     createTextNode: (t) => ({ textContent: t }),
     addEventListener() {},
     createElement: () => { const e = fakeElement(); (fb.created ||= []).push(e); return e; },
   };
+  const queue = new EventQueue(path.join(fb.disk, "events"));
+  const pictures = new PictureStore(path.join(fb.disk, "pictures"));
+  const status = (who) => ({ ...queue.status(who), pictures: pictures.list(who).length });
+  const post = async (events) => {
+    (fb.requests ||= []).push(events.length);
+    if (fb.offline) return { ok: false, offline: true };
+    if (fb.portalStatus) return { ok: false, status: fb.portalStatus, body: {} };
+    return { ok: true, status: 200, body: fb.portal.take(events, realNow()) };
+  };
   const listeners = {};
+  const windowListeners = {};
+  // A closed app writes nothing any more.
+  const alive = (fn) => async (...a) => (fb.run === run ? fn(...a) : new Promise(() => {}));
+  const bootedAt = fb.bootedAt ?? atMs - 60e3;
   globalThis.window = {
-    addEventListener() {},
+    addEventListener(type, fn) { (windowListeners[type] ||= []).push(fn); },
     confirm: () => true,
     tracker: {
-      platform: "win32",
-      storeGet: async (k) => fb.store.get(k) ?? null,
-      storeSet: async (k, v) => { if (v == null) fb.store.delete(k); else fb.store.set(k, v); },
+      platform: fb.platform || "win32",
+      storeGet: alive(async (k) => structuredClone(fb.store.get(k)) ?? null),
+      storeSet: alive(async (k, v) => { if (v == null) fb.store.delete(k); else fb.store.set(k, structuredClone(v)); }),
       getIdleTime: async () => Math.floor((Date.now() - fb.lastInputMs) / 1000),
+      uptimeSeconds: () => (Date.now() - bootedAt - (fb.clockChangedMs || 0)) / 1000,
+      portalTime: async () => (fb.offline ? { ok: false } : { ok: true, diff: fb.clockWrongMs || 0 }),
+      queueAdd: alive(async (who, items) => { queue.add(who, structuredClone(items)); return status(who); }),
+      queueStatus: alive(async (who) => status(who)),
+      queueChecked: alive(async (who, diff) => { queue.checked(who, diff); pictures.checked(who, diff); }),
+      pictureAdd: alive(async (who, item, files) => {
+        pictures.add(who, { file: crypto.randomUUID(), day: "2026-09-15", item: structuredClone(item) }, files);
+        return status(who);
+      }),
+      sendUnsent: alive(async ({ uid: who, idToken, alive: ping }) => {
+        assert.equal(idToken, `id-token-${who}`);
+        const r = await queue.send(who, post, ping);
+        if (r.ok && pictures.list(who).length) {
+          await pictures.send(who, async ({ file }) => ({ thumb: `thumb/${file}`, full: `full/${file}` }), { add: (w, [{ event, fix }]) => queue.add(w, [{ event: { ...event, shot: { ...event.shot, img: undefined } }, fix }]) });
+          const more = await queue.send(who, post);
+          r.covered = Math.max(r.covered, more.covered);
+          r.life = Math.max(r.life, more.life);
+          Object.assign(r.days, more.days);
+        }
+        return structuredClone({ ...r, unsent: status(who) });
+      }),
+      getTrackerWeek: async () => (fb.week ? { ok: true, week: fb.week } : { ok: false, code: "offline" }),
       takeScreenshot: async () => {
         fb.shots = (fb.shots || 0) + 1;
         if (!fb.captureOk) throw new Error("no screens in test");
         return [{ dataUrl: "data:image/png;base64,AA", width: 100, height: 50, screenName: "Screen 1" }];
       },
-      getActivityContexts: async () => ({ active: { summary: "Test app" }, perScreen: [] }),
-      getAppVersion: async () => "1.0.10",
+      getActivityContexts: async () => ({ active: { summary: "Test app", appName: "Test", windowTitle: "Window" }, perScreen: [] }),
+      getAppVersion: async () => "1.0.13",
+      checkPermissions: async () => { await fb.permissionGate; return { screenRecording: true, accessibility: true, idleTime: true }; },
       getLinearTickets: async (token) => {
         (fb.ticketCalls ||= []).push(token);
         return fb.linear || { ok: true, tickets: TICKETS };
       },
-      sendTrackerEvent: async (token, event) => {
-        (fb.events ||= []).push({ token, ...event, at: Date.now() });
-        return fb.eventReply ? fb.eventReply(event) : { ok: true, sent: true };
-      },
-      showNotification: async () => {},
+      showNotification: async (title) => void (fb.notes ||= []).push(title),
       logEvent: async () => {},
-      onUpdateStatus() {}, onDiagnostic() {}, onAppClosing() {},
+      onUpdateStatus() {}, onDiagnostic() {},
       onPowerEvent: (cb) => { listeners.power = cb; },
+      onQuitAsked: (cb) => { listeners.quit = cb; },
+      onWindowHidden: (cb) => { listeners.hidden = cb; },
+      quitReady: () => { fb.quitAt = Date.now(); },
     },
   };
-  const file = path.join(dir, `renderer-${++launches}.js`);
+  Object.defineProperty(globalThis, "navigator", { value: { get onLine() { return !fb.offline; } }, configurable: true });
+  const file = path.join(dir, `renderer-${++launches}.mjs`);
   fs.writeFileSync(file, rendererSrc);
   await import(pathToFileURL(file).href);
-  fb.authCb({ uid: "u1", email: "u1@test", getIdToken: async () => "id-token-u1" });
-  await flush(50);
+  void fb.authCb({ uid, email: `${uid}@test`, getIdToken: async () => `id-token-${uid}` });
+  await settle();
+  if (fb.offline) await advance(6e3, { working: false }); // the clock check gives up after 5 s
+  await settle();
   // Most scenarios are about time, not tickets: pick one unless told not to.
-  if (fb.autoPick !== false) await pick(TICKETS[0]);
+  if (fb.autoPick !== false && !fb.pickerState.selected) await pick(TICKETS[0]);
   return {
     els,
-    power: async (name) => { listeners.power(name); await flush(); },
-    click: async (id) => { if (!els[id].disabled) els[id].handlers.click(); await flush(50); },
+    text: (id) => els[id].textContent,
+    state: () => fb.store.get("work"),
+    pending: (who = uid) => status(who),
+    power: async (name) => { listeners.power(name); await settle(); },
+    quit: async () => { listeners.quit(); await settle(); },
+    hide: async () => { listeners.hidden(); await settle(); },
+    online: async () => { fb.offline = false; windowListeners.online.forEach((fn) => fn()); await settle(); },
+    click: async (id) => {
+      const el = els[id];
+      if (el.disabled) return;
+      (el.onclick || el.handlers.click)();
+      await settle();
+    },
   };
+}
+
+// Lets promises run, and the short wait before sending pass.
+async function settle() {
+  await flush(40);
+  mock.timers.tick(400);
+  await flush(40);
 }
 
 // Advance the clock. While working, the user touches the keyboard constantly.
@@ -186,469 +228,563 @@ async function advance(ms, { working }) {
   while (Date.now() < end) {
     if (working) fb.lastInputMs = Date.now();
     mock.timers.tick(Math.min(5000, end - Date.now()));
-    await flush(3);
+    await flush(4);
   }
+  if (working) fb.lastInputMs = Date.now();
 }
+// The computer sleeps: the clock goes on, nothing in the app does.
+const sleep = (untilMs) => mock.timers.setTime(untilMs);
 
 const at = (day, h, m = 0) => new Date(2026, 8, day, h, m).getTime(); // September 2026, local time
-const sessions = () => Object.entries(fb.sessions).map(([id, s]) => ({ id, ...s }));
-const windowSec = (s) => (s.endTime - s.startTime) / 1000;
+const key = (ms) => new Date(ms + 5 * H).toISOString().slice(0, 10);
+const mins = (ms) => Math.round(ms / MIN);
+const hhmm = (ms) => new Date(ms).toTimeString().slice(0, 5);
+const blocks = () => fb.portal.blocks().filter((b) => b.e - b.s > 45e3).map((b) => `${b.k} ${hhmm(b.s + 30e3)}-${hhmm(b.e + 30e3)} ${b.t}`);
+const sent = (type) => fb.portal.events.filter((e) => e.type === type);
+const day = (ms) => fb.portal.day(key(ms));
+const near = (a, b, slack, what) => assert.ok(Math.abs(a - b) <= slack, `${what}: ${a} isn't near ${b}`);
 
-function reset() {
-  fb = globalThis.__fb = { sessions: {}, n: 0, store: new Map(), hold: new Set(), lastInputMs: 0 };
+function reset(more = {}) {
+  fb = globalThis.__fb = { store: new Map(), lastInputMs: 0, portal: createPortal(), disk: fs.mkdtempSync(path.join(os.tmpdir(), "tracker-disk-")), ...more };
+  errors.length = 0;
 }
-
-test("A: overnight gap is not copied into the next morning's idle", async () => {
-  reset();
-  fb.lastInputMs = at(15, 9);
-  const app = await launch(at(15, 9));
+const begin = async (ms, more) => {
+  reset(more);
+  fb.lastInputMs = ms;
+  const app = await launch(ms);
   await app.click("start-btn");
-  await advance(8 * H, { working: true }); // 09:00-17:00, then the PC is shut down
+  return app;
+};
 
-  // Next morning: Windows reports ~15h since the last input. The tracker
-  // recovers yesterday's session and auto-starts a new one; the user only
-  // touches the mouse 30s later.
-  const app2 = await launch(at(16, 8));
-  await advance(30e3, { working: false });
-  await advance(8 * H, { working: true });
-  await app2.click("end-btn");
+// ─── A: a normal day ────────────────────────────────────────────────────────
 
-  const [day1, day2] = sessions();
-  assert.equal(day1.status, "ended");
-  assert.ok(Math.abs(day1.endTime - at(15, 17)) < MIN, `day1 ended at ${day1.endTime}`);
-  assert.equal(day2.status, "ended");
-  assert.ok(day2.idleTime < 60, `day2 idle should be ~30s, got ${(day2.idleTime / 3600).toFixed(2)}h`);
-  assert.ok(Math.abs(day2.duration - 8 * 3600) < 120, `day2 duration ${day2.duration}s`);
+test("A: a day with a break: the portal has exactly what was worked, and the window agrees", async () => {
+  const app = await begin(at(15, 9));
+  await advance(2 * H, { working: true });
+  await app.click("stop-btn");
+  assert.equal(app.text("state-text"), "On a break");
+  await advance(30 * MIN, { working: false });
+  await app.click("stop-btn");
+  await advance(1 * H, { working: true });
+  await app.click("end-btn");
+  near(mins(day(at(15, 9)).active), 180, 0, "active");
+  assert.equal(app.text("today-total-time"), "3h");
+  assert.equal(app.text("sync-text"), "Synced");
+  assert.equal(app.els["day-summary"].hidden, false, "Day wrapped");
+  assert.deepEqual(fb.portal.refused, []);
+  assert.deepEqual(errors, []);
 });
 
-test("A: a 2-minute screen lock counts as 2 minutes idle, not 17", async () => {
-  reset();
-  fb.lastInputMs = at(15, 9);
-  const app = await launch(at(15, 9));
-  await app.click("start-btn");
+test("A: away from the keyboard: idle from the last input, then active again", async () => {
+  const app = await begin(at(15, 9));
+  await advance(60 * MIN, { working: true });
+  await advance(40 * MIN, { working: false });
+  await advance(20 * MIN, { working: true });
+  await app.click("end-btn");
+  const d = day(at(15, 9));
+  near(mins(d.idle), 40, 1, "idle");
+  near(mins(d.active), 80, 1, "active");
+  assert.equal(app.text("today-total-time"), `${Math.floor(Math.round(d.active / MIN) / 60)}h ${Math.round(d.active / MIN) % 60}m`);
+});
+
+test("A: a 2-minute screen lock counts as 2 minutes idle", async () => {
+  const app = await begin(at(15, 9));
   await advance(1 * H, { working: true });
   await app.power("lock-screen");
   await advance(2 * MIN, { working: false });
   await app.power("unlock-screen");
   await advance(1 * H, { working: true });
   await app.click("end-btn");
-
-  const [s] = sessions();
-  assert.ok(Math.abs(s.idleTime - 120) <= 10, `idle should be ~120s, got ${s.idleTime}s`);
+  near(day(at(15, 9)).idle / 1000, 120, 10, "idle seconds");
 });
 
-test("B: a session closed by next-boot recovery does not count idle as work", async () => {
-  reset();
-  fb.lastInputMs = at(15, 9);
-  const app = await launch(at(15, 9));
-  await app.click("start-btn");
-  await advance(2 * H, { working: true });
-  await advance(1 * H, { working: false }); // genuine 1h break, 11:00-12:00
-  await advance(5 * H, { working: true }); // until 17:00, then the PC is shut down
-
-  fb.lastInputMs = at(16, 8); // the user logged in by keyboard this time
-  await launch(at(16, 8));
-
-  const [day1] = sessions();
-  assert.equal(day1.status, "ended");
-  assert.ok(Math.abs(day1.idleTime - 3600) < 120, `idle ${day1.idleTime}s`);
-  assert.ok(Math.abs(day1.duration - 7 * 3600) < 120, `duration should be ~7h, got ${(day1.duration / 3600).toFixed(2)}h`);
-  assert.ok(day1.duration + day1.idleTime <= windowSec(day1) + 1, "duration + idle exceeds the session window");
+test("A: the live total never counts the same minute twice while answers come in", async () => {
+  fb = null;
+  const app = await begin(at(15, 9), { captureOk: true });
+  for (let m = 5; m <= 120; m += 5) {
+    await advance(5 * MIN, { working: true });
+    if (m === 60) await pick(TICKETS[1]);
+    const text = app.text("today-total-time");
+    const [, h, mm] = /^(?:(\d+)h)? ?(?:(\d+)m)?$/.exec(text);
+    near((Number(h) || 0) * 60 + (Number(mm) || 0), m, 1, `after ${m} minutes`);
+  }
+  assert.deepEqual(errors, []);
 });
 
-test("C: clicking Start while recovery is running does not leave a stuck active session", async () => {
-  reset();
-  fb.lastInputMs = at(15, 9);
-  const app = await launch(at(15, 9));
-  await app.click("start-btn");
-  await advance(8 * H, { working: true });
-
-  // Next boot with slow Firestore: the user clicks Start at every chance.
-  fb.hold.add("endSession");
-  fb.lastInputMs = at(16, 8);
-  const app2 = await launch(at(16, 8));
-  await app2.click("start-btn");
-  fb.hold.delete("endSession");
-  fb.hold.add("createSession");
-  await flush(50);
-  await app2.click("start-btn");
-  fb.hold.delete("createSession");
-  await flush(50);
-
-  const active = sessions().filter((s) => s.status === "active");
-  assert.equal(active.length, 1, `expected 1 active session, got ${active.map((s) => s.id)}`);
-  assert.equal(fb.store.get("sessionId"), active[0].id);
-});
-
-test("D: a session running at midnight is ended at 23:59:59 and a new one starts", async () => {
-  reset();
-  fb.lastInputMs = at(15, 20);
-  const app = await launch(at(15, 20));
-  await app.click("start-btn");
-  await advance(4 * H + 5 * MIN, { working: true }); // 20:00 -> 00:05
-
-  const [old, fresh] = sessions();
-  assert.equal(old.status, "ended", "old session was not ended at midnight");
-  assert.equal(old.endTime.getTime(), at(15, 23, 59) + 59999);
-  assert.ok(Math.abs(old.duration - 4 * 3600) < 120, `duration ${old.duration}s`);
-  assert.equal(fresh?.status, "active", "no new session at 00:00");
-});
-
-test("E: the admin's idle threshold is used (5 min instead of 15)", async () => {
-  reset();
-  fb.settings = { idleThresholdMin: 5 };
-  fb.lastInputMs = at(17, 9);
-  const app = await launch(at(17, 9));
-  await app.click("start-btn");
-  await advance(1 * H, { working: true });
-  await advance(8 * MIN, { working: false }); // away 8 min: idle with a 5-min threshold
-  await advance(30 * MIN, { working: true });
-  await app.click("end-btn");
-
-  const [s1] = sessions();
-  assert.ok(s1.idleTime >= 5 * 60, `idle should be counted, got ${s1.idleTime}s`);
-});
-
-test("E: with the default 15-min threshold, 8 minutes away is not idle", async () => {
-  reset();
-  fb.lastInputMs = at(17, 9);
-  const app = await launch(at(17, 9));
-  await app.click("start-btn");
-  await advance(1 * H, { working: true });
-  await advance(8 * MIN, { working: false });
-  await advance(30 * MIN, { working: true });
-  await app.click("end-btn");
-
-  const [s1] = sessions();
-  assert.equal(s1.idleTime, 0);
-});
-
-test("F: the admin's screenshot interval is used (every 5 min instead of 10)", async () => {
-  reset();
-  fb.settings = { screenshotIntervalMin: 5 };
-  fb.lastInputMs = at(18, 9);
-  const app = await launch(at(18, 9));
-  await app.click("start-btn");
-  await advance(1 * H, { working: true });
-  await app.click("end-btn");
-
-  // One screenshot per 5-minute block: about 12 in an hour (10-min blocks give 6).
-  assert.ok(fb.shots >= 11 && fb.shots <= 13, `expected ~12 screenshot attempts, got ${fb.shots}`);
-});
-
-test("G: a session saves its active/idle blocks (idle starts at the last input)", async () => {
-  reset();
-  fb.lastInputMs = at(19, 9);
-  const app = await launch(at(19, 9));
-  await app.click("start-btn");
-  await advance(1 * H, { working: true });       // 09:00-10:00 active
-  await advance(30 * MIN, { working: false });   // 10:00-10:30 away (idle after 15 min, backdated)
-  await advance(30 * MIN, { working: true });    // 10:30-11:00 active
-  await app.click("end-btn");
-
-  const [s1] = sessions();
-  const blocks = (s1.segments || []).map((b) => b.k + Math.round((b.e - b.s) / MIN));
-  assert.equal(s1.segments?.[0]?.k, "a");
-  const idle = s1.segments.filter((b) => b.k === "i").reduce((n, b) => n + (b.e - b.s), 0);
-  const active = s1.segments.filter((b) => b.k === "a").reduce((n, b) => n + (b.e - b.s), 0);
-  assert.ok(Math.abs(idle - 30 * MIN) <= 1 * MIN, `idle blocks ${blocks.join(",")}`);
-  assert.ok(Math.abs(active - 90 * MIN) <= 1 * MIN, `active blocks ${blocks.join(",")}`);
-});
-
-test("H: manual time replaces the tracked minutes it covers, whatever they were", async () => {
-  const { applyManualOverride } = await import(new URL("../manualOverride.js", import.meta.url).href);
-  // Tracker 13:00-17:00; idle 14:00-14:20 and 14:30-15:00 (mouse moved 14:20-14:30), idle 15:45-16:00.
-  const t = (h, m = 0) => Date.UTC(2026, 10, 11, h, m);
-  const segments = [
-    { k: "a", s: t(13), e: t(14) }, { k: "i", s: t(14), e: t(14, 20) }, { k: "a", s: t(14, 20), e: t(14, 30) },
-    { k: "i", s: t(14, 30), e: t(15) }, { k: "a", s: t(15), e: t(15, 45) }, { k: "i", s: t(15, 45), e: t(16) },
-    { k: "a", s: t(16), e: t(17) },
-  ];
-  const r = applyManualOverride([{ start: t(13), end: t(17), segments }], [{ start: t(14), end: t(15) }]);
-  assert.equal(r.idleCut, 50 * MIN);
-  assert.equal(r.activeCut, 10 * MIN);
-  assert.deepEqual(r.replaced, [{ activeMs: 10 * MIN, idleMs: 50 * MIN }]);
-
-  // Partly outside tracked time: only the overlapping half replaces anything.
-  const r2 = applyManualOverride([{ start: t(13), end: t(17), segments }], [{ start: t(12, 30), end: t(13, 30) }]);
-  assert.equal(r2.activeCut, 30 * MIN);
-  assert.equal(r2.idleCut, 0);
-
-  // Older session without blocks: split by its idle share (1h idle of 4h).
-  const r3 = applyManualOverride([{ start: t(13), end: t(17), activeMs: 180 * MIN, idleMs: 60 * MIN }], [{ start: t(14), end: t(15) }]);
-  assert.equal(Math.round(r3.idleCut / MIN), 15);
-  assert.equal(Math.round(r3.activeCut / MIN), 45);
-});
-
-test("I: deleting manual time gives the tracked minutes back; overlapping entries count once", async () => {
-  const { applyManualOverride, mergeWindows } = await import(new URL("../manualOverride.js", import.meta.url).href);
-  const t = (h, m = 0) => Date.UTC(2026, 10, 11, h, m);
-  const session = { start: t(13), end: t(17), segments: [
-    { k: "a", s: t(13), e: t(14) }, { k: "i", s: t(14), e: t(15) }, { k: "a", s: t(15), e: t(17) },
-  ] };
-  // Added: 14:00-15:00 replaces the idle hour.
-  const added = applyManualOverride([session], mergeWindows([{ start: t(14), end: t(15) }]));
-  assert.equal(added.idleCut, 60 * MIN);
-  assert.equal(added.activeCut, 0);
-  // Deleted: nothing is replaced any more, so idle is back.
-  const deleted = applyManualOverride([session], mergeWindows([]));
-  assert.equal(deleted.idleCut, 0);
-  assert.equal(deleted.activeCut, 0);
-  // Two overlapping entries (e.g. two devices) are merged before anything is replaced.
-  const merged = mergeWindows([{ start: t(14), end: t(15) }, { start: t(14, 30), end: t(15, 30) }]);
-  assert.deepEqual(merged, [{ start: t(14), end: t(15, 30) }]);
-  const both = applyManualOverride([session], merged);
-  assert.equal(both.idleCut, 60 * MIN);
-  assert.equal(both.activeCut, 30 * MIN);
-});
-
-test("J: each screenshot saves the block it was taken in (INC-222)", async () => {
-  reset();
-  fb.captureOk = true;
-  fb.lastInputMs = at(21, 9);
-  const app = await launch(at(21, 9));
-  await app.click("start-btn");
-  await advance(35 * MIN, { working: true });
-  await app.click("end-btn");
-
-  const blocks = (fb.saved || []).map((args) => args[5]);
-  assert.ok(blocks.length >= 3, `expected 3 screenshots, got ${blocks.length}`);
-  blocks.forEach((b, i) => {
-    assert.equal(b.blockEndElapsedMs - b.blockStartElapsedMs, 10 * MIN);
-    assert.equal(b.blockStartElapsedMs, i * 10 * MIN);
-  });
-});
-
-test("K: Today's total drops as soon as a screenshot's time is removed (INC-222)", async () => {
-  reset();
-  fb.lastInputMs = at(22, 9);
-  const app = await launch(at(22, 9));
-  await app.click("start-btn");
-  await advance(30 * MIN, { working: true });
-  const before = app.els["today-total-time"].textContent;
-  assert.match(before, /^30m$/);
-  fb.removedCb(10 * MIN); // the portal deleted a screenshot: 10 min of active time removed
-  await flush();
-  assert.match(app.els["today-total-time"].textContent, /^20m$/);
-});
-
-test("L: a heartbeat every 2 minutes while a session is open, paused too; none after it ends", async () => {
-  reset();
-  fb.lastInputMs = at(23, 9);
-  const app = await launch(at(23, 9));
-  await app.click("start-btn");
-  const [{ id }] = sessions();
-  // One straight away on start, then every 2 minutes.
-  assert.equal(fb.beats.filter((b) => b.id === id).length, 1);
+test("A: the admin's settings are used, and kept for opening without internet", async () => {
+  const app = await begin(at(15, 9), { settings: { idleThresholdMin: 30 } });
   await advance(10 * MIN, { working: true });
-  assert.equal(fb.beats.filter((b) => b.id === id).length, 6);
-  assert.ok(Date.now() - fb.sessions[id].lastSeenAt < 2 * MIN);
-  // The saved blocks reach the last heartbeat.
-  const blocks = fb.sessions[id].segments;
-  assert.equal(blocks[blocks.length - 1].e, fb.sessions[id].lastSeenAt);
-
-  // Paused: the app is alive, so beats go on (the portal keeps it open).
-  await app.click("stop-btn");
-  const paused = fb.beats.length;
-  await advance(6 * MIN, { working: false });
-  assert.equal(fb.beats.length - paused, 3);
-
-  // Ended: no more beats for that session.
   await app.click("end-btn");
-  assert.equal(fb.sessions[id].status, "ended");
-  const ended = fb.beats.filter((b) => b.id === id).length;
-  await advance(10 * MIN, { working: false });
-  assert.equal(fb.beats.filter((b) => b.id === id).length, ended);
+  fb.offline = true;
+  fb.lastInputMs = at(15, 10);
+  const app2 = await launch(at(15, 10));
+  await app2.click("start-btn");
+  await advance(20 * MIN, { working: false });
+  assert.equal(app2.state().open.k, "a", "20 minutes isn't idle at a 30-minute limit");
+  await advance(11 * MIN, { working: false });
+  assert.equal(app2.state().open.k, "i");
 });
 
-test("L: after a shutdown, beats stop at the last one and the next start ends the session there", async () => {
-  reset();
-  fb.lastInputMs = at(24, 9);
-  const app = await launch(at(24, 9));
-  await app.click("start-btn");
-  const [{ id }] = sessions();
-  await advance(61 * MIN, { working: true }); // the PC is switched off at 10:01
-  const lastBeat = fb.sessions[id].lastSeenAt;
-  assert.ok(at(24, 10) - lastBeat <= 0 && at(24, 10, 1) - lastBeat < 2 * MIN);
+// ─── B: shutdown, restart, crash, sleep: the same rule on every computer ────
 
-  // Next morning the app starts and writes the real end, close to the last beat.
-  const app2 = await launch(at(25, 8));
-  await advance(30e3, { working: false });
-  const s = fb.sessions[id];
-  assert.equal(s.status, "ended");
-  assert.ok(Math.abs(s.endTime - at(24, 10, 1)) < 1 * MIN, `ended at ${new Date(s.endTime).toTimeString()}`);
-  await app2.click("end-btn");
-});
+for (const platform of ["win32", "darwin"]) {
+  test(`B (${platform}): restarted during the day: goes on by itself, without a question`, async () => {
+    await begin(at(15, 9), { platform });
+    await advance(2 * H, { working: true });
+    fb.autoPick = false;
+    fb.lastInputMs = at(15, 11, 5);
+    const app = await launch(at(15, 11, 5));
+    assert.equal(app.state().status, "running");
+    assert.equal(app.els["still-ticket"].hidden, true);
+    await advance(1 * H, { working: true });
+    await app.click("end-btn");
+    near(mins(day(at(15, 9)).active), 180, 1, "active");
+    assert.deepEqual(fb.portal.refused, []);
+  });
 
-// ─── M: Linear ticket ("Working on") ───────────────────────────────────────
+  test(`B (${platform}): off overnight: yesterday is right, today starts at the first input and asks`, async () => {
+    await begin(at(15, 9), { platform });
+    await advance(8 * H, { working: true });
+    fb.autoPick = false;
+    const app = await launch(at(16, 8)); // the app opens, nobody is there yet
+    assert.equal(app.state().away, true);
+    assert.equal(day(at(16, 8)).active, 0);
+    await advance(10 * MIN, { working: false });
+    assert.equal(app.state().away, true);
+    await advance(30 * MIN, { working: true });
+    assert.equal(app.els["still-ticket"].hidden, false, "Still working on this?");
+    await app.click("still-yes");
+    assert.equal(app.els["still-ticket"].hidden, true);
+    await app.click("end-btn");
+    near(mins(day(at(15, 9)).active), 480, 1, "yesterday");
+    near(mins(day(at(16, 9)).active), 30, 1, "today");
+    assert.equal(day(at(16, 9)).idle, 0);
+  });
 
-test("M: Start needs a ticket; the session records it, this computer and the version", async () => {
-  reset();
+  test(`B (${platform}): paused at shutdown never starts by itself; ended waits for Start`, async () => {
+    const app = await begin(at(15, 9), { platform });
+    await advance(1 * H, { working: true });
+    await app.click("stop-btn");
+    fb.autoPick = false;
+    fb.lastInputMs = at(15, 10, 30);
+    const same = await launch(at(15, 10, 30));
+    assert.equal(same.state().status, "paused", "the same day it's still a break");
+    fb.lastInputMs = at(16, 9);
+    const next = await launch(at(16, 9));
+    await advance(5 * MIN, { working: true });
+    assert.equal(next.state().status, "stopped");
+    assert.equal(next.text("start-btn-text"), "Choose a ticket to start");
+    near(mins(day(at(15, 9)).active), 60, 0, "active");
+    assert.equal(day(at(16, 9)).active, 0);
+  });
+}
+
+test("B: 'Still working on this?' answered with another ticket: the time since the start moves there", async () => {
+  await begin(at(15, 9));
+  await advance(1 * H, { working: true });
   fb.autoPick = false;
+  fb.lastInputMs = at(16, 9);
+  const app = await launch(at(16, 9));
+  await advance(12 * MIN, { working: true });
+  await app.click("still-change");
+  assert.equal(fb.pickerOpened, 1);
+  await pick(TICKETS[1]);
+  assert.equal(app.els["still-ticket"].hidden, true);
+  await advance(10 * MIN, { working: true });
+  await app.click("end-btn");
+  assert.deepEqual(blocks(), ["a 09:00-10:00 iss-218", "a 09:00-09:22 iss-215"]);
+});
+
+test("B: lid closed overnight with the timer running: every worked hour is kept, the night isn't counted", async () => {
+  for (const wakeFirst of [true, false]) {
+    const app = await begin(at(15, 9));
+    await advance(8 * H, { working: true });
+    await app.power("suspend");
+    sleep(at(16, 9));
+    if (wakeFirst) await app.power("resume");
+    else await advance(16e3, { working: false });
+    assert.equal(app.state().away, true);
+    await advance(20 * MIN, { working: true });
+    assert.equal(app.els["still-ticket"].hidden, false);
+    await app.click("end-btn");
+    near(mins(day(at(15, 9)).active), 480, 1, "yesterday");
+    assert.equal(mins(day(at(15, 9)).idle), 0);
+    near(mins(day(at(16, 9)).active), 20, 1, "today");
+  }
+});
+
+test("B: lid closed over lunch: a gap, then it goes on without a question", async () => {
+  const app = await begin(at(15, 9));
+  await advance(3 * H, { working: true });
+  sleep(at(15, 13));
+  await app.power("unlock-screen"); // unlocking means they're here
+  assert.equal(app.state().away, false);
+  assert.equal(app.els["still-ticket"].hidden, true);
+  await advance(1 * H, { working: true });
+  await app.click("end-btn");
+  assert.deepEqual(blocks(), ["a 09:00-12:00 iss-218", "a 13:00-14:00 iss-218"]);
+});
+
+test("B: working past midnight is split there; nobody there at midnight waits for them", async () => {
+  const app = await begin(at(15, 23));
+  await advance(70 * MIN, { working: true });
+  assert.equal(app.state().ask, null);
+  assert.deepEqual(blocks(), ["a 23:00-00:00 iss-218"]);
+  await app.click("end-btn");
+  assert.deepEqual(blocks(), ["a 23:00-00:00 iss-218", "a 00:00-00:10 iss-218"]);
+
+  const app2 = await begin(at(17, 22));
+  await advance(3 * H, { working: false });
+  assert.equal(app2.state().away, true);
+  assert.equal(blocks().some((b) => b.startsWith("i 00:")), false, "no idle time on the new day");
+});
+
+test("B: Quit from the menu ends the work and sends it; closing the window says it goes on, once", async () => {
+  const app = await begin(at(15, 9));
+  await advance(1 * H, { working: true });
+  await app.hide();
+  await app.hide();
+  assert.deepEqual(fb.notes, ["Still tracking"]);
+  assert.equal(app.state().status, "running");
+  await app.quit();
+  assert.ok(fb.quitAt);
+  assert.equal(app.state().status, "stopped");
+  near(mins(day(at(15, 9)).active), 60, 0, "active");
+});
+
+test("B: Start pressed while the app is still checking permissions waits for the check and starts", async () => {
+  let done;
+  reset({ platform: "darwin", permissionGate: new Promise((r) => (done = r)) });
+  fb.lastInputMs = at(15, 9);
+  const app = await launch(at(15, 9));
+  await app.click("start-btn");
+  assert.equal(app.text("start-btn-text"), "Starting…");
+  done();
+  await settle();
+  assert.equal(app.state().status, "running");
+});
+
+// ─── C: no internet, a portal in trouble, a wrong clock ─────────────────────
+
+test("C: a whole day without internet: nothing is lost, and all of it arrives", async () => {
+  const app = await begin(at(15, 9), { offline: true });
+  assert.equal(app.state().status, "running", "Start needs no internet");
+  await advance(1 * H, { working: true });
+  await pick(TICKETS[1]);
+  await advance(1 * H, { working: true });
+  assert.equal(app.text("sync-text"), "Offline");
+  assert.equal(app.text("today-total-time"), "2h");
+  await app.click("end-btn");
+  assert.equal(fb.portal.events.length, 0);
+  await app.online();
+  assert.equal(app.pending().waiting, 0);
+  assert.equal(app.text("sync-text"), "Synced");
+  assert.deepEqual(blocks(), ["a 09:00-10:00 iss-218", "a 10:00-11:00 iss-215"]);
+  assert.equal(app.text("today-total-time"), "2h");
+});
+
+test("C: shut down offline, opened offline, then online: both days are right", async () => {
+  await begin(at(15, 9), { offline: true });
+  await advance(3 * H, { working: true });
+  fb.autoPick = false;
+  fb.lastInputMs = at(16, 9);
+  const app = await launch(at(16, 9));
+  assert.equal(app.state().status, "running");
+  await advance(1 * H, { working: true });
+  await app.online();
+  await app.click("end-btn");
+  near(mins(day(at(15, 9)).active), 180, 1, "yesterday");
+  near(mins(day(at(16, 9)).active), 60, 1, "today");
+  assert.deepEqual(fb.portal.refused, []);
+});
+
+test("C: the portal fails for a while: it's tried again less and less often, and nothing is lost", async () => {
+  const app = await begin(at(15, 9));
+  fb.portalStatus = 500;
+  fb.requests = [];
+  await pick(TICKETS[1]);
+  await advance(60 * MIN, { working: true });
+  assert.ok(fb.requests.length < 70, `${fb.requests.length} requests in an hour`);
+  assert.equal(app.text("sync-text"), "Sending");
+  fb.portalStatus = 0;
+  await advance(6 * MIN, { working: true });
+  await app.click("end-btn");
+  assert.equal(app.text("sync-text"), "Synced");
+  near(mins(day(at(15, 9)).active), 66, 1, "active");
+});
+
+test("C: a clock an hour wrong is corrected before anything is sent", async () => {
+  for (const wrong of [-H, H]) {
+    reset({ clockWrongMs: -wrong });
+    const pc = at(15, 9) + wrong; // what the computer shows at 9:00
+    fb.lastInputMs = pc;
+    const app = await launch(pc);
+    await app.click("start-btn");
+    await advance(1 * H, { working: true });
+    await app.click("end-btn");
+    assert.deepEqual(blocks(), ["a 09:00-10:00 iss-218"]);
+    assert.deepEqual(fb.portal.refused, []);
+  }
+});
+
+test("C: a wrong clock without internet: the times move once when it's back", async () => {
+  reset({ clockWrongMs: H, offline: true, captureOk: true });
+  const pc = at(15, 9) - H;
+  fb.lastInputMs = pc;
+  const app = await launch(pc);
+  await app.click("start-btn");
+  await advance(1 * H, { working: true });
+  await pick(TICKETS[1]);
+  await app.online();
+  await advance(30 * MIN, { working: true });
+  await app.click("end-btn");
+  assert.deepEqual(blocks(), ["a 09:00-10:00 iss-218", "a 10:00-10:30 iss-215"]);
+  for (const s of sent("screenshot.added")) assert.ok(s.shot.at > at(15, 9) && s.shot.at < at(15, 10, 31));
+  assert.deepEqual(fb.portal.refused, []);
+});
+
+test("C: the clock is changed while working: the work goes on at the right time", async () => {
+  for (const change of [-H, H]) {
+    const app = await begin(at(15, 9));
+    await advance(1 * H, { working: true });
+    mock.timers.setTime(Date.now() + change);
+    fb.clockChangedMs = change; // the time since the computer started didn't change
+    fb.clockWrongMs = -change;
+    await advance(1 * H, { working: true });
+    await app.click("end-btn");
+    assert.deepEqual(blocks(), ["a 09:00-11:00 iss-218"], `changed by ${change / H} h`);
+    assert.deepEqual(fb.portal.refused, []);
+  }
+});
+
+test("C: 'still here' after 10 quiet minutes, running or on a break; none after End", async () => {
+  const app = await begin(at(15, 9));
+  await advance(65 * MIN, { working: true });
+  near(sent("alive").length, 6, 1, "in 65 minutes");
+  await app.click("stop-btn");
+  const before = sent("alive").length;
+  await advance(25 * MIN, { working: false });
+  near(sent("alive").length - before, 2, 0, "on a break");
+  assert.equal(sent("alive").at(-1).paused, true);
+  await app.click("end-btn");
+  const ended = sent("alive").length;
+  await advance(30 * MIN, { working: false });
+  assert.equal(sent("alive").length, ended);
+});
+
+test("C: time older than 14 days is refused, kept and shown", async () => {
+  const app = await begin(at(1, 9), { offline: true });
+  await advance(200 * MIN, { working: true });
+  await app.click("end-btn");
+  fb.autoPick = false;
+  fb.offline = false;
+  const app2 = await launch(at(20, 9));
+  await advance(20e3, { working: false });
+  assert.equal(app2.text("sync-text"), "Not all sent");
+  assert.equal(app2.text("banner-title"), "3h 20m couldn't be sent");
+  app2.els["banner-action"].onclick();
+  assert.equal(app2.els["notice-sheet"].hidden, false);
+  const [line] = app2.els["notice-lines"].children;
+  assert.deepEqual(line.children.map((c) => c.textContent), ["Tue 1 Sept, 9:00 AM – 12:20 PM", "Older than 14 days"]);
+  assert.equal(app2.els["banner"].hidden, true, "read: the line goes");
+  assert.equal(app2.pending().refused.length, 1, "but it's kept");
+});
+
+// ─── D: people ──────────────────────────────────────────────────────────────
+
+test("D: signing out with everything sent asks nothing; without internet it warns and keeps it", async () => {
+  const app = await begin(at(15, 9));
+  await advance(30 * MIN, { working: true });
+  await app.click("logout-btn");
+  assert.equal(fb.signedOut, true);
+  near(mins(day(at(15, 9)).active), 30, 0, "ended and sent");
+
+  const app2 = await begin(at(15, 9));
+  await advance(15 * MIN, { working: true });
+  fb.offline = true;
+  await advance(45 * MIN, { working: true });
+  await app2.click("logout-btn");
+  assert.equal(fb.signedOut, false);
+  assert.equal(app2.text("notice-text"), "It stays on this computer. Sign in here within 14 days to send it.");
+  assert.match(app2.text("notice-title"), /^\d+m not sent yet$/);
+  await app2.click("notice-first"); // Stay signed in
+  assert.equal(app2.state().status, "running", "staying changes nothing");
+  await app2.click("logout-btn");
+  await app2.click("notice-second"); // Sign out
+  await advance(6e3, { working: false });
+  assert.equal(fb.signedOut, true);
+
+  // Someone else signs in here: nothing of the first person's is sent as theirs.
+  fb.offline = false;
+  fb.autoPick = false;
+  await launch(at(15, 11), { uid: "u2" });
+  assert.equal(fb.portal.events.filter((e) => e.type === "block.closed").length, 0);
+  // The first person is back.
+  await launch(at(15, 12));
+  await settle();
+  near(mins(day(at(15, 9)).active), 60, 1, "all of it arrived");
+});
+
+test("D: someone else signs in while the first one's work was left running: it's ended for them, where it was saved", async () => {
+  await begin(at(15, 9));
+  await advance(1 * H, { working: true });
+  fb.autoPick = false;
+  const other = await launch(at(15, 14), { uid: "u2" });
+  assert.equal(other.state().status, "stopped");
+  assert.equal(other.pending("u1").waiting, 2);
+  await launch(at(15, 15));
+  await settle();
+  near(mins(day(at(15, 9)).active), 60, 1, "active");
+});
+
+test("D: the day of the update: the old session is ended the old way first, then the work goes on", async () => {
+  reset({ offline: true });
+  const s0 = at(15, 9);
+  for (const [k, v] of Object.entries({
+    sessionId: "old1", sessionUserId: "u1", sessionStartTime: s0, sessionStartedAtMs: s0, sessionPersistedAtMs: at(15, 11), sessionElapsedMs: 0, sessionIdleMs: 20 * MIN,
+    sessionSegments: { log: [{ k: "a", s: s0, e: at(15, 10) }, { k: "i", s: at(15, 10), e: at(15, 10, 20) }], open: { k: "a", s: at(15, 10, 20) } },
+    selectedTicket: { uid: "u1", ...TICKETS[0], pickedDay: "2026-09-15" },
+  })) fb.store.set(k, v);
+  fb.lastInputMs = at(15, 11, 10);
+  const app = await launch(at(15, 11, 10));
+  assert.equal(app.state().status, "running", "it goes on by itself");
+  await advance(5 * MIN, { working: true });
+  assert.equal(fb.portal.events.length, 0);
+  await app.online();
+  await advance(6 * MIN, { working: true });
+  assert.equal(fb.ended.id, "old1");
+  assert.equal(fb.ended.endTime.getTime(), at(15, 11));
+  assert.deepEqual([fb.ended.duration, fb.ended.idleTime], [100 * 60, 20 * 60]);
+  assert.equal(fb.store.get("sessionId"), undefined);
+  await app.click("end-btn");
+  assert.deepEqual(blocks(), ["a 11:10-11:21 iss-218"], "only what's new is sent as events");
+  // The next launch has nothing old left to do.
+  fb.ended = null;
+  await launch(at(15, 12));
+  assert.equal(fb.ended, null);
+});
+
+// ─── E: screenshots ─────────────────────────────────────────────────────────
+
+test("E: each screenshot has its ticket, computer, and the 10 minutes it stands for", async () => {
+  const app = await begin(at(22, 9), { captureOk: true });
+  await advance(20 * MIN, { working: true });
+  await app.click("stop-btn");
+  await advance(30 * MIN, { working: false });
+  await app.click("stop-btn");
+  await pick(TICKETS[1]);
+  await advance(20 * MIN, { working: true });
+  await app.click("end-btn");
+  const shots = sent("screenshot.added").map((e) => e.shot);
+  assert.equal(shots.length, 4);
+  assert.deepEqual(shots.map((s) => s.t), ["iss-218", "iss-218", "iss-215", "iss-215"]);
+  assert.deepEqual(shots.map((s) => s.win.filter((w) => w.e - w.s > MIN).map((w) => `${hhmm(w.s + 30e3)}-${hhmm(w.e + 30e3)}`)), [["09:00-09:10"], ["09:10-09:20"], ["09:50-10:00"], ["10:00-10:10"]]);
+  for (const s of shots) assert.ok(s.win.some((w) => s.at >= w.s && s.at <= w.e));
+  assert.equal(shots[0].summary, "Screen 1: Test app");
+  assert.equal(new Set(fb.portal.events.map((e) => e.device)).size, 1);
+});
+
+test("E: the admin's screenshot interval, also when it changes while working", async () => {
+  await begin(at(22, 9), { captureOk: true, settings: { screenshotIntervalMin: 5 } });
+  await advance(30 * MIN, { working: true });
+  near(sent("screenshot.added").length, 6, 1, "every 5 minutes");
+  fb.settingsCb({ manualTimeAllowed: false, screenshotIntervalMin: 30, idleThresholdMin: 15 });
+  const before = sent("screenshot.added").length;
+  await advance(60 * MIN, { working: true });
+  near(sent("screenshot.added").length - before, 2, 1, "every 30 minutes");
+});
+
+test("E: without internet screenshots wait on this computer and are sent later", async () => {
+  const app = await begin(at(22, 9), { captureOk: true, offline: true });
+  await advance(60 * MIN, { working: true });
+  near(app.pending().pictures, 6, 0, "waiting");
+  await app.online();
+  assert.equal(app.pending().pictures, 0);
+  assert.equal(app.text("sync-text"), "Synced");
+  assert.equal(sent("screenshot.added").length, 6);
+  await advance(10 * MIN, { working: true });
+});
+
+test("E: none on a break or while nobody is there", async () => {
+  const app = await begin(at(22, 9), { captureOk: true });
+  await app.click("stop-btn");
+  await advance(60 * MIN, { working: false });
+  assert.equal(fb.shots || 0, 0);
+  await app.click("stop-btn");
+  await advance(1 * MIN, { working: true });
+  sleep(at(22, 13));
+  await advance(60 * MIN, { working: false });
+  assert.equal(app.state().away, true);
+  assert.equal(fb.shots || 0, 0);
+});
+
+// ─── M: the Linear ticket ("Working on") ────────────────────────────────────
+
+test("M: Start needs a ticket; the portal gets its details, this computer and the version", async () => {
+  reset({ autoPick: false });
   fb.lastInputMs = at(22, 9);
   const app = await launch(at(22, 9));
-  assert.equal(app.els["start-btn-text"].textContent, "Choose a ticket to start");
+  assert.equal(app.text("start-btn-text"), "Choose a ticket to start");
   assert.equal(fb.pickerState.required, true);
   assert.deepEqual(fb.ticketCalls, ["id-token-u1"], "tickets load once at sign-in, with the login's token");
-  assert.equal(fb.pickerState.tickets.length, 2);
-
   await app.click("start-btn");
-  assert.equal(sessions().length, 0, "started without a ticket");
+  assert.equal(app.state().status, "stopped", "started without a ticket");
   assert.equal(fb.pickerOpened, 1, "Start should open the ticket menu");
-
   await pick(TICKETS[0]);
-  assert.equal(app.els["start-btn-text"].textContent, "Start");
+  assert.equal(app.text("start-btn-text"), "Start");
   await app.click("start-btn");
-  await advance(20 * MIN, { working: true });
-
-  const [s] = sessions();
-  assert.equal(s.taskId, "iss-218");
-  assert.deepEqual(s.tasks["iss-218"], {
-    type: "linear", identifier: "INC-218", title: "Weekly hours: person week panel",
-    url: "https://linear.app/x/issue/INC-218", projectId: "p1", project: "Portal",
-    status: "In Progress", statusType: "started", at: at(22, 9),
+  const [{ task, device, app: version }] = sent("task.changed");
+  assert.deepEqual(task, {
+    key: "iss-218", type: "linear", identifier: "INC-218", title: "Weekly hours: person week panel",
+    url: "https://linear.app/x/issue/INC-218", project: "Portal", status: "In Progress",
   });
-  assert.equal(s.appVersion, "1.0.10");
-  assert.match(s.deviceId, /^[0-9a-f-]{36}$/);
-  assert.ok(s.segments.length > 0 && s.segments.every((b) => b.t === "iss-218"));
+  assert.equal(version, "1.0.13");
+  assert.match(device, /^[0-9a-f-]{36}$/);
 });
 
-test("M: switching ticket mid-session splits the block; idle keeps the ticket; one write per switch", async () => {
-  reset();
-  fb.lastInputMs = at(22, 9);
-  const app = await launch(at(22, 9));
-  await app.click("start-btn");
-  await advance(60 * MIN, { working: true }); // 09:00-10:00 on INC-218
-  await pick(TICKETS[1]); // 10:00 switch to INC-215
+test("M: another ticket splits the block; idle keeps it; on a break it counts from Resume", async () => {
+  const app = await begin(at(22, 9));
+  await advance(60 * MIN, { working: true });
+  await pick(TICKETS[1]);
   await advance(30 * MIN, { working: true });
-  await advance(20 * MIN, { working: false }); // idle from 10:30, detected at 10:45
-  await app.click("end-btn");
-
-  const [s] = sessions();
-  assert.deepEqual(Object.keys(s.tasks).sort(), ["iss-215", "iss-218"]);
-  assert.equal(s.taskId, "iss-215");
-  const mins = (b) => Math.round((b.e - b.s) / MIN);
-  const byTicket = (t, k) => s.segments.filter((b) => b.t === t && b.k === k).reduce((n, b) => n + mins(b), 0);
-  assert.equal(byTicket("iss-218", "a"), 60);
-  assert.equal(byTicket("iss-215", "a"), 30);
-  assert.ok(byTicket("iss-215", "i") >= 19, `idle on INC-215: ${byTicket("iss-215", "i")}m`);
-  assert.equal(s.segments.filter((b) => !b.t).length, 0, "every block has a ticket");
-  assert.equal(fb.taskWrites.length, 1, "one write for the switch");
-
-  // Picking the same ticket again changes nothing.
-  reset();
-  fb.lastInputMs = at(22, 9);
-  const app2 = await launch(at(22, 9));
-  await app2.click("start-btn");
+  await advance(20 * MIN, { working: false });
   await advance(10 * MIN, { working: true });
+  await app.click("stop-btn");
   await pick(TICKETS[0]);
-  assert.equal((fb.taskWrites || []).length, 0);
-  assert.equal(sessions()[0].segments.length, 1);
-});
-
-test("M: a switch while paused: no new block until Resume, which starts on the new ticket", async () => {
-  reset();
-  fb.lastInputMs = at(22, 9);
-  const app = await launch(at(22, 9));
-  await app.click("start-btn");
-  await advance(30 * MIN, { working: true });
-  await app.click("stop-btn"); // pause
   await advance(10 * MIN, { working: false });
-  await pick(TICKETS[1]);
-  await advance(5 * MIN, { working: false });
-  await app.click("stop-btn"); // resume
-  await advance(20 * MIN, { working: true });
+  await app.click("stop-btn");
+  await advance(10 * MIN, { working: true });
+  await pick(TICKETS[0]); // the same one: nothing changes
   await app.click("end-btn");
-
-  const [s] = sessions();
-  const blocks = s.segments.map((b) => `${b.k}${Math.round((b.e - b.s) / MIN)}:${b.t}`);
-  assert.deepEqual(blocks, ["a30:iss-218", "a20:iss-215"]);
-  assert.equal(s.taskId, "iss-215");
-  assert.ok(s.tasks["iss-215"] && s.tasks["iss-218"]);
-});
-
-test("M: each screenshot saves the ticket it was taken on and the computer", async () => {
-  reset();
-  fb.captureOk = true;
-  fb.lastInputMs = at(22, 9);
-  const app = await launch(at(22, 9));
-  await app.click("start-btn");
-  await advance(20 * MIN, { working: true });
-  await pick(TICKETS[1]);
-  await advance(20 * MIN, { working: true });
-  await app.click("end-btn");
-
-  const extras = (fb.saved || []).map((args) => args[6]);
-  assert.ok(extras.length >= 4, `expected 4 screenshots, got ${extras.length}`);
-  assert.deepEqual(extras.slice(0, 2).map((x) => x.t), ["iss-218", "iss-218"]);
-  assert.deepEqual(extras.slice(-2).map((x) => x.t), ["iss-215", "iss-215"]);
-  extras.forEach((x) => assert.equal(x.deviceId, sessions()[0].deviceId));
-});
-
-test("M: the session started at midnight carries the ticket on", async () => {
-  reset();
-  fb.lastInputMs = at(15, 23);
-  const app = await launch(at(15, 23));
-  await app.click("start-btn");
-  await advance(70 * MIN, { working: true }); // 23:00 -> 00:10
-
-  const [old, fresh] = sessions();
-  assert.equal(old.status, "ended");
-  assert.ok(old.segments.every((b) => b.t === "iss-218"));
-  assert.equal(fresh.taskId, "iss-218");
-  assert.ok(fresh.tasks["iss-218"]);
-  assert.ok(fresh.segments.every((b) => b.t === "iss-218"));
-  // The pick now belongs to the new day: End, then Start again, needs no new pick.
-  await app.click("end-btn");
-  await app.click("start-btn");
-  assert.equal(sessions().length, 3);
+  assert.deepEqual(blocks(), [
+    "a 09:00-10:00 iss-218", "a 10:00-10:30 iss-215", "i 10:30-10:50 iss-215", "a 10:50-11:00 iss-215", "a 11:10-11:20 iss-218",
+  ]);
 });
 
 test("M: the pick survives a restart the same day, not the next morning", async () => {
-  reset();
-  fb.autoPick = false;
+  reset({ autoPick: false });
   fb.lastInputMs = at(22, 9);
   const app = await launch(at(22, 9));
   await pick(TICKETS[1]);
   await app.click("start-btn");
   await advance(10 * MIN, { working: true });
   await app.click("end-btn");
-
   const app2 = await launch(at(22, 15)); // reopened the same afternoon
   assert.equal(fb.pickerState.selected?.id, "iss-215");
-  assert.equal(app2.els["start-btn-text"].textContent, "Start");
-
+  assert.equal(app2.text("start-btn-text"), "Start");
   const app3 = await launch(at(23, 9)); // next morning
   assert.equal(fb.pickerState.selected, null);
-  assert.equal(app3.els["start-btn-text"].textContent, "Choose a ticket to start");
+  assert.equal(app3.text("start-btn-text"), "Choose a ticket to start");
 });
 
-test("M: a running session restored after a restart keeps its ticket and blocks", async () => {
-  reset();
-  fb.lastInputMs = at(22, 9);
-  const app = await launch(at(22, 9));
-  await app.click("start-btn");
-  await advance(30 * MIN, { working: true });
-  fb.autoPick = false;
-  await launch(Date.now()); // app restarted while the session runs
-  await advance(10 * MIN, { working: true });
-  const s = sessions().find((x) => x.status !== "ended");
-  assert.equal(fb.pickerState.selected?.id, "iss-218");
-  assert.ok(s.segments.every((b) => b.t === "iss-218"));
-});
-
-test("M: a reload with a new status updates the running session's snapshot", async () => {
-  reset();
-  fb.lastInputMs = at(22, 9);
-  const app = await launch(at(22, 9));
-  await app.click("start-btn");
+test("M: a reload with a new status reaches the portal and doesn't split the block", async () => {
+  await begin(at(22, 9));
   await advance(10 * MIN, { working: true });
   fb.linear = { ok: true, tickets: [{ ...TICKETS[0], status: { name: "In Review", type: "started", color: "#4cb782" } }, TICKETS[1]] };
   fb.picker.onReload();
-  await flush(30);
-  const [s] = sessions();
-  assert.equal(s.tasks["iss-218"].status, "In Review");
-  assert.equal(s.segments.length, 1, "a status change doesn't split the block");
+  await settle();
+  assert.equal(sent("task.changed").at(-1).task.status, "In Review");
+  assert.equal(sent("block.started").length, 1);
   assert.equal(fb.pickerState.selected.status.name, "In Review");
 });
 
@@ -662,7 +798,6 @@ test("M: Linear down keeps the saved list and says why; not in Linear is its own
   assert.equal(fb.pickerState.tickets.length, 2, "the saved list stays");
   assert.equal(fb.pickerState.error.code, "linear_unavailable");
   assert.equal(fb.pickerState.loading, false);
-
   fb.linear = { ok: false, code: "not_in_linear", message: "No Linear account uses u1@test" };
   fb.picker.onReload();
   await flush(30);
@@ -678,245 +813,143 @@ test("M: logout forgets the pick and the saved list", async () => {
   await app.click("logout-btn");
   assert.equal(fb.store.get("selectedTicket"), undefined);
   assert.equal(fb.store.get("linearTickets"), undefined);
-  assert.ok(fb.store.get("deviceId"), "the computer's id stays");
 });
 
-// ─── N: events to the portal (Discord alerts) ──────────────────────────────
-const pkDay = (ms) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Karachi", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
-const events = () => (fb.events || []).map(({ at: _at, token: _t, ...e }) => e);
+// ─── N: manual time ─────────────────────────────────────────────────────────
 
-test("N: only the first Start of the day says 'started work'; End then Start again doesn't; the next day does", async () => {
-  reset();
-  fb.lastInputMs = at(22, 9);
-  let app = await launch(at(22, 9));
-  await app.click("start-btn");
-  assert.deepEqual(events(), [{ type: "timer.started", firstOfDay: true }]);
-  assert.equal(fb.events[0].token, "id-token-u1", "sent with the person's login");
-  assert.deepEqual(fb.store.get("workStartedDay"), { uid: "u1", day: pkDay(at(22, 9)) });
-
-  await advance(10 * MIN, { working: true });
-  await app.click("end-btn");
-  await app.click("start-btn");
-  assert.deepEqual(events().map((e) => e.firstOfDay), [true, false]);
-
-  await app.click("end-btn");
-  app = await launch(at(22, 15)); // reopened the same afternoon
-  await app.click("start-btn");
-  assert.deepEqual(events().map((e) => e.firstOfDay), [true, false, false]);
-
-  await app.click("end-btn");
-  app = await launch(at(23, 9)); // next morning
-  await app.click("start-btn");
-  assert.deepEqual(events().map((e) => e.firstOfDay), [true, false, false, true]);
-});
-
-test("N: pause, resume, idle, the midnight restart and a restart while running send nothing", async () => {
-  reset();
-  fb.lastInputMs = at(15, 20);
-  const app = await launch(at(15, 20));
-  await app.click("start-btn");
-  await advance(10 * MIN, { working: true });
-  await app.click("stop-btn"); // pause
-  await advance(5 * MIN, { working: false });
-  await app.click("stop-btn"); // resume
-  await advance(30 * MIN, { working: false }); // goes idle
-  await advance(4 * H, { working: true }); // past midnight: the session restarts at 00:00
-  assert.equal(sessions().length, 2, "a new session at midnight");
-  await launch(Date.now()); // the app restarts with the session running
-  await flush(50);
-  assert.deepEqual(events(), [{ type: "timer.started", firstOfDay: true }]);
-});
-
-// 3 Dec: the PC went off with the timer running; next day the app closed that
-// session and started a new one by itself, and no "started work" was posted.
-test("N: the app starting a session by itself the next morning posts 'started work' once", async () => {
-  reset();
-  fb.lastInputMs = at(24, 9);
-  const app = await launch(at(24, 9));
-  await app.click("start-btn");
-  await advance(61 * MIN, { working: true }); // the PC is switched off at 10:01
-  assert.deepEqual(events(), [{ type: "timer.started", firstOfDay: true }]);
-
-  await launch(at(25, 14, 30)); // next day: the app reopens and starts a session itself
-  await flush(50);
-  assert.equal(sessions().length, 2, "a new session was started automatically");
-  assert.deepEqual(events().map((e) => e.firstOfDay), [true, true], "the new day is announced");
-
-  await advance(2 * H, { working: true }); // the PC goes off again at 16:30
-  await launch(at(25, 16, 35)); // and the app starts a session itself again
-  await flush(50);
-  assert.equal(sessions().length, 3);
-  assert.deepEqual(events().map((e) => e.firstOfDay), [true, true], "nothing more the same day");
-});
-
-test("N: a failed send is tried once more after 30 s and never stops the work; the next Start tries again", async () => {
-  reset();
-  fb.eventReply = () => ({ ok: false, code: "offline" });
-  fb.lastInputMs = at(22, 9);
-  const app = await launch(at(22, 9));
-  await app.click("start-btn");
-  assert.equal(sessions()[0].status, "active", "tracking started anyway");
-  assert.equal(fb.events.length, 1);
-  await advance(31e3, { working: true });
-  assert.equal(fb.events.length, 2, "one retry");
-  await advance(5 * MIN, { working: true });
-  assert.equal(fb.events.length, 2, "no more retries");
-  assert.equal(fb.store.get("workStartedDay"), undefined, "the day isn't marked as told");
-
-  fb.eventReply = null; // the portal is back
-  await app.click("end-btn");
-  await app.click("start-btn");
-  assert.deepEqual(events().at(-1), { type: "timer.started", firstOfDay: true });
-  assert.ok(fb.store.get("workStartedDay"));
-
-  // A refused event (400) isn't retried.
-  fb.eventReply = () => ({ ok: false, status: 400, code: "error" });
-  await app.click("end-btn");
-  await app.click("start-btn");
-  const count = fb.events.length;
-  await advance(31e3, { working: true });
-  assert.equal(fb.events.length, count);
-});
-
-test("N: manual time added and deleted send its minutes and note, only after the save worked", async () => {
-  reset();
-  fb.settings = { manualTimeAllowed: true };
-  fb.lastInputMs = at(22, 15);
-  const app = await launch(at(22, 15));
-  const form = app.els["manual-form"];
-  const fill = (from, to, note) => {
+test("N: added with or without internet; replaces tracked time; removed gives it back", async () => {
+  const app = await begin(at(22, 13), { settings: { manualTimeAllowed: true } });
+  await advance(2 * H, { working: true });
+  const add = async (from, to, note, forTicket = "note") => {
     app.els["manual-from"].value = from;
     app.els["manual-to"].value = to;
     app.els["manual-note"].value = note;
+    app.els["manual-for"].value = forTicket;
+    await app.els["manual-form"].handlers.submit({ preventDefault() {} });
+    await settle();
   };
-  const submit = async () => { await form.handlers.submit({ preventDefault() {} }); await flush(30); };
+  fb.offline = true;
+  await add("12:30", "13:30", "  meeting with Zoya ");
+  assert.equal(app.text("today-manual-time"), "1h");
+  fb.offline = false;
+  await advance(1 * MIN, { working: true });
+  const [m] = sent("manual.added");
+  assert.deepEqual([m.entry.note, mins(m.entry.e - m.entry.s)], ["meeting with Zoya", 60]);
+  near(mins(day(at(22, 13)).active), 90, 11, "tracked time it covers is replaced");
+  assert.equal(app.text("today-total-time"), "1h 31m");
 
-  fill("13:00", "14:15", "  meeting with Zoya ");
-  await submit();
-  const day = pkDay(at(22, 13));
-  assert.deepEqual(events(), [{ type: "manual_time.created", minutes: 75, note: "meeting with Zoya", date: day }]);
+  await add("09:00", "09:30", "", "iss-215");
+  assert.equal(sent("manual.added")[1].entry.t, "iss-215");
+  assert.ok(sent("task.changed").some((e) => e.task.key === "iss-215"));
 
-  // Saving failed: nothing is sent.
-  fb.failManual = true;
-  fill("10:00", "10:30", "standup");
-  await submit();
-  assert.equal(fb.events.length, 1);
-  fb.failManual = false;
-
-  const del = fb.created.filter((e) => e.className === "manual-item-delete").at(-1);
+  const del = fb.created.filter((e) => e.className === "manual-item-delete").at(-2);
   del.handlers.click();
-  await flush(30);
-  assert.deepEqual(events().at(-1), { type: "manual_time.deleted", minutes: 75, note: "meeting with Zoya", date: day });
+  await settle();
+  assert.equal(sent("manual.removed").length, 1);
+  assert.deepEqual(fb.portal.refused, []);
 });
 
-// ─── O: a note instead of a ticket ─────────────────────────────────────────
+test("N: turned off before it was sent: refused, taken out of today, shown", async () => {
+  const app = await begin(at(22, 13), { settings: { manualTimeAllowed: true }, offline: true });
+  app.els["manual-from"].value = "10:00";
+  app.els["manual-to"].value = "11:00";
+  app.els["manual-note"].value = "call";
+  app.els["manual-for"].value = "note";
+  fb.settingsCb({ manualTimeAllowed: true, screenshotIntervalMin: 10, idleThresholdMin: 15 });
+  await app.els["manual-form"].handlers.submit({ preventDefault() {} });
+  await settle();
+  assert.equal(app.text("today-manual-time"), "1h");
+  fb.portal.allowManual(false);
+  await app.online();
+  assert.equal(app.text("today-manual-time"), "0m");
+  assert.equal(app.text("banner-title"), "1h couldn't be sent");
+});
 
-test("O: a note is only used once added; Start then works and the session keeps it like a ticket", async () => {
-  reset();
-  fb.autoPick = false;
+// ─── O: a note instead of a ticket ──────────────────────────────────────────
+
+test("O: a note is only used once added; Start then works and it's kept like a ticket", async () => {
+  reset({ autoPick: false });
   fb.lastInputMs = at(24, 9);
   const app = await launch(at(24, 9));
   await noteMode(true);
   assert.equal(fb.pickerState.noteMode, true);
   assert.equal(fb.noteFocused, 1, "the note box gets the focus");
-  assert.equal(app.els["start-btn-text"].textContent, "Add a note to start");
-
+  assert.equal(app.text("start-btn-text"), "Add a note to start");
   // Typed but not added: Start doesn't create it, it goes back to the box.
   await typeNote("Client call prep");
-  assert.equal(app.els["start-btn-text"].textContent, "Add a note to start");
+  assert.equal(app.text("start-btn-text"), "Add a note to start");
   await app.click("start-btn");
-  assert.equal(sessions().length, 0, "nothing started from a typed-only note");
+  assert.equal(app.state().status, "stopped", "nothing started from a typed-only note");
   assert.equal(fb.noteFocused, 2);
-
   // Blank can't be added.
   await addNote("   ");
   assert.equal(fb.pickerState.selected, null);
-
   await addNote("  Client   call prep ");
   assert.equal(fb.pickerState.selected?.type, "note");
   assert.equal(fb.pickerState.noteText, "", "the box is cleared once added");
-  assert.equal(app.els["start-btn-text"].textContent, "Start");
+  assert.equal(app.text("start-btn-text"), "Start");
   await app.click("start-btn");
-  await advance(20 * MIN, { working: true });
-
-  const [s] = sessions();
-  assert.match(s.taskId, /^note-[0-9a-f]+$/);
-  assert.deepEqual(s.tasks[s.taskId], { type: "note", title: "Client call prep", at: at(24, 9) });
-  assert.ok(s.segments.length > 0 && s.segments.every((b) => b.t === s.taskId));
-  assert.deepEqual(events(), [{ type: "timer.started", firstOfDay: true }], "Discord 'started work' as usual");
+  const { task } = sent("task.changed")[0];
+  assert.match(task.key, /^note-[0-9a-f]+$/);
+  assert.deepEqual(task, { key: task.key, type: "note", title: "Client call prep" });
+  assert.equal(app.state().open.t, task.key);
 });
 
 test("O: while running, typing changes nothing; Edit + Cancel keeps the note; Edit + Save switches", async () => {
-  reset();
-  fb.autoPick = false;
+  reset({ autoPick: false });
   fb.lastInputMs = at(24, 9);
   const app = await launch(at(24, 9));
   await noteMode(true);
   await addNote("Sprint planning");
   await app.click("start-btn");
   await advance(10 * MIN, { working: true });
-
+  const starts = () => sent("block.started").length;
   await editNote();
   assert.equal(fb.pickerState.noteEditing, true);
   assert.equal(fb.pickerState.noteText, "Sprint planning", "Edit starts from the current note");
   await typeNote("Sprint planning and a typo");
   await cancelNote();
   assert.equal(fb.pickerState.noteEditing, false);
-  assert.equal((fb.taskWrites || []).length, 0, "Cancel writes nothing");
   assert.equal(fb.pickerState.selected.title, "Sprint planning");
-
   await editNote();
   await addNote("   "); // Save with a blank note: refused, still editing
-  assert.equal((fb.taskWrites || []).length, 0);
   await addNote("x".repeat(121)); // too long: refused
-  assert.equal((fb.taskWrites || []).length, 0);
-
+  assert.equal(starts(), 1);
   await addNote("Sprint review"); // Save
-  await advance(10 * MIN, { working: true });
-  await app.click("end-btn");
-  const [s] = sessions();
-  assert.equal(fb.taskWrites.length, 1, "one write for the switch");
-  assert.deepEqual(Object.values(s.tasks).map((t) => t.title).sort(), ["Sprint planning", "Sprint review"]);
+  assert.equal(starts(), 2);
+  assert.deepEqual(sent("task.changed").map((e) => e.task.title), ["Sprint planning", "Sprint review"]);
 });
 
-test("O: two notes, then a ticket, then back to the first note from Today's notes: its time keeps adding up", async () => {
-  reset();
-  fb.autoPick = false;
+test("O: two notes, a ticket, then back to the first note from Today's notes: its time keeps adding up", async () => {
+  reset({ autoPick: false });
   fb.lastInputMs = at(24, 9);
   const app = await launch(at(24, 9));
   await noteMode(true);
   await addNote("Interview prep");
   await app.click("start-btn");
-  await advance(30 * MIN, { working: true }); // 09:00-09:30 note A
+  await advance(30 * MIN, { working: true });
   await newNote();
   assert.equal(fb.pickerState.noteAdding, true, "New note opens an empty box");
   assert.equal(fb.pickerState.noteText, "");
   assert.equal(fb.pickerState.selected.title, "Interview prep", "the current note stays until the new one is added");
-  await addNote("Client call"); // 09:30-09:50 note B
+  await addNote("Client call");
   await advance(20 * MIN, { working: true });
-  await pick(TICKETS[0]); // 09:50-10:10 ticket
+  await pick(TICKETS[0]);
   assert.equal(fb.pickerState.noteMode, false);
   await advance(20 * MIN, { working: true });
-
   assert.deepEqual(fb.pickerState.notes.map((n) => n.title), ["Client call", "Interview prep"], "today's notes, newest first");
-  await pickNote("Interview prep"); // 10:10-10:25 back on note A
+  await pickNote("Interview prep");
   await advance(15 * MIN, { working: true });
   await app.click("end-btn");
-
-  const [s] = sessions();
-  const id = (title) => Object.keys(s.tasks).find((k) => s.tasks[k].title === title);
-  const mins = (b) => Math.round((b.e - b.s) / MIN);
-  const on = (t) => s.segments.filter((b) => b.t === t && b.k === "a").reduce((n, b) => n + mins(b), 0);
-  assert.equal(Object.keys(s.tasks).length, 3, "note A, note B and the ticket");
+  const id = (title) => sent("task.changed").find((e) => e.task.title === title).task.key;
+  const on = (t) => mins(fb.portal.blocks().filter((b) => b.t === t && b.k === "a").reduce((n, b) => n + (b.e - b.s), 0));
   assert.equal(on(id("Interview prep")), 45, "30 + 15 minutes on note A, one task");
   assert.equal(on(id("Client call")), 20);
   assert.equal(on("iss-218"), 20);
-  assert.equal(fb.taskWrites.length, 3, "one write per switch");
 });
 
 test("O: today's notes and the added note survive a restart the same day, not the next morning", async () => {
-  reset();
-  fb.autoPick = false;
+  reset({ autoPick: false });
   fb.lastInputMs = at(24, 9);
   const app = await launch(at(24, 9));
   await noteMode(true);
@@ -924,60 +957,38 @@ test("O: today's notes and the added note survive a restart the same day, not th
   await app.click("start-btn");
   await advance(10 * MIN, { working: true });
   await app.click("end-btn");
-
   const app2 = await launch(at(24, 15));
   assert.equal(fb.pickerState.noteMode, true);
   assert.equal(fb.pickerState.selected?.title, "Team training");
   assert.deepEqual(fb.pickerState.notes.map((n) => n.title), ["Team training"]);
-  assert.equal(app2.els["start-btn-text"].textContent, "Start");
-
+  assert.equal(app2.text("start-btn-text"), "Start");
   const app3 = await launch(at(25, 9));
   assert.equal(fb.pickerState.noteMode, false);
   assert.equal(fb.pickerState.selected, null);
   assert.deepEqual(fb.pickerState.notes, [], "a new day starts with no notes");
-  assert.equal(app3.els["start-btn-text"].textContent, "Choose a ticket to start");
+  assert.equal(app3.text("start-btn-text"), "Choose a ticket to start");
 });
 
-test("O: 'Pick a ticket instead' keeps the running note until a ticket is picked; logout forgets today's notes", async () => {
-  reset();
-  fb.autoPick = false;
+test("O: 'Pick a ticket instead' keeps the running note until a ticket is picked; New note + Cancel keeps it too; logout forgets them", async () => {
+  reset({ autoPick: false });
   fb.lastInputMs = at(24, 9);
   const app = await launch(at(24, 9));
   await noteMode(true);
   await addNote("Client call");
   await app.click("start-btn");
   await advance(10 * MIN, { working: true });
-  await noteMode(false);
-  assert.equal(fb.pickerState.noteMode, false);
-  assert.equal(fb.pickerState.selected.type, "note", "still on the note");
-  assert.equal((fb.taskWrites || []).length, 0);
-  await pick(TICKETS[1]);
-  assert.equal(sessions()[0].taskId, "iss-215");
-  assert.ok(fb.store.get("todayNotes"));
-  await app.click("end-btn");
-  await app.click("logout-btn");
-  assert.equal(fb.store.get("todayNotes"), undefined);
-});
-
-test("O: New note + Cancel keeps the current note; a new note doesn't remove the first from today's notes", async () => {
-  reset();
-  fb.autoPick = false;
-  fb.lastInputMs = at(24, 9);
-  const app = await launch(at(24, 9));
-  await noteMode(true);
-  await addNote("Design review");
-  await app.click("start-btn");
-  await advance(10 * MIN, { working: true });
   await newNote();
   await typeNote("Something else");
   await cancelNote();
   assert.equal(fb.pickerState.noteAdding, false);
-  assert.equal(fb.pickerState.selected.title, "Design review");
-  assert.equal((fb.taskWrites || []).length, 0, "Cancel writes nothing");
-
-  await newNote();
-  await addNote("Code review");
-  assert.equal(sessions()[0].taskId, fb.pickerState.selected.id);
-  assert.deepEqual(fb.pickerState.notes.map((n) => n.title), ["Code review", "Design review"]);
-  assert.equal(fb.taskWrites.length, 1);
+  await noteMode(false);
+  assert.equal(fb.pickerState.noteMode, false);
+  assert.equal(fb.pickerState.selected.type, "note", "still on the note");
+  assert.equal(sent("block.started").length, 1);
+  await pick(TICKETS[1]);
+  assert.equal(app.state().open.t, "iss-215");
+  assert.ok(fb.store.get("todayNotes"));
+  await app.click("end-btn");
+  await app.click("logout-btn");
+  assert.equal(fb.store.get("todayNotes"), undefined);
 });
