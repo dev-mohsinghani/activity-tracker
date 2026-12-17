@@ -17,6 +17,7 @@ const {
 } = require("electron");
 const path = require("path");
 const fs = require("fs");
+const os = require("os");
 const Store = require("electron-store");
 const { autoUpdater } = require("electron-updater");
 // "dev" for the Dev build (scripts/set-flavor.mjs): the separate "Activity
@@ -36,6 +37,8 @@ const {
   fromCognitoIdentityPool,
 } = require("@aws-sdk/credential-provider-cognito-identity");
 const execFilePromise = util.promisify(execFile);
+const { EventQueue } = require("./eventQueue.js");
+const { PictureStore } = require("./pictureStore.js");
 
 const store = new Store();
 const isDev = !app.isPackaged;
@@ -44,8 +47,6 @@ let mainWindow = null;
 let tray = null;
 let windowsApi = null;
 let activeWinLoadError = null;
-let isCloseFlowInProgress = false;
-let hasHandledPreQuit = false;
 let updateCheckInterval = null;
 
 const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -198,7 +199,7 @@ function configureAutoUpdates() {
 
   autoUpdater.on("update-downloaded", (info) => {
     const version = info?.version || "latest";
-    const body = `Version ${version} is ready and will install when you close the app.`;
+    const body = `Version ${version} is ready. Restart the tracker to install it.`;
 
     sendUpdateStatus("downloaded", version);
     if (Notification.isSupported()) {
@@ -226,60 +227,24 @@ function configureAutoUpdates() {
   scheduleAutoUpdateChecks();
 }
 
-function requestSessionEndBeforeQuit(timeoutMs = 20000) {
-  return new Promise((resolve) => {
-    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.webContents) {
-      resolve();
-      return;
-    }
-
-    let resolved = false;
-    const finish = () => {
-      if (resolved) return;
-      resolved = true;
-      clearTimeout(timeoutHandle);
-      ipcMain.removeListener("app-closing-done", onDone);
-      resolve();
-    };
-
-    const onDone = () => finish();
-    const timeoutHandle = setTimeout(finish, timeoutMs);
-
-    ipcMain.once("app-closing-done", onDone);
-
-    try {
-      mainWindow.webContents.send("app-closing");
-    } catch (error) {
-      console.error("Failed to notify renderer about app close:", error);
-      finish();
-    }
-  });
-}
-
-async function runPreQuitFlow(timeoutMs = 20000) {
-  if (hasHandledPreQuit || isCloseFlowInProgress) {
-    return;
-  }
-
-  isCloseFlowInProgress = true;
-  hasHandledPreQuit = true;
-
-  // Only set pendingSessionEndAtMs if not already set by shutdown handler
-  if (
-    !store.has("pendingSessionEndAtMs") ||
-    !store.get("pendingSessionEndAtMs")
-  ) {
-    store.set("pendingSessionEndAtMs", Date.now());
-  }
-
-  try {
-    await requestSessionEndBeforeQuit(timeoutMs);
-  } catch (error) {
-    console.error("Failed to end session before quit:", error);
-  } finally {
-    app.isQuitting = true;
+// Quit from the tracker's own menus is a person saying they're done: the window
+// ends the work (like End) and sends it, then the app closes. Every other way
+// out (shutdown, restart, an update, a crash) does nothing here: the note on
+// this computer says the work was running, and the next launch goes on from it
+// (workLog.js). That's the same on Mac and Windows, and needs no internet.
+const QUIT_TIMEOUT_MS = 5000;
+let quitAsked = false;
+function quitByPerson() {
+  if (quitAsked) return;
+  quitAsked = true;
+  const leave = () => {
+    clearTimeout(timer);
     app.quit();
-  }
+  };
+  const timer = setTimeout(leave, QUIT_TIMEOUT_MS);
+  ipcMain.once("quit-ready", leave);
+  if (!mainWindow || mainWindow.isDestroyed()) leave();
+  else mainWindow.webContents.send("quit-asked");
 }
 
 async function getMacOSWindows() {
@@ -522,23 +487,51 @@ function createWindow() {
     height: Math.min(720, screen.getPrimaryDisplay().workAreaSize.height - 40),
     resizable: false,
     backgroundColor: "#0b0b0c", // the design's background, no white flash
+    // Mac: the click that brings the window to the front also counts, so Start
+    // works the first time. The page ignores it on everything else.
+    acceptFirstMouse: true,
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
+      // Hidden or covered, the timer, idle check and screenshots go on.
+      backgroundThrottling: false,
       preload: path.join(__dirname, "preload.js"),
     },
   });
 
   mainWindow.loadFile("index.html");
 
-  mainWindow.on("close", async (event) => {
-    if (app.isQuitting || hasHandledPreQuit || isCloseFlowInProgress) {
-      return;
-    }
-
+  // Closing the window only hides it: tracking goes on, and the icon in the
+  // menu bar (Windows: the tray) opens it again.
+  mainWindow.on("close", (event) => {
+    if (app.isQuitting || !tray) return;
     event.preventDefault();
-    void runPreQuitFlow();
+    mainWindow.hide();
+    mainWindow.webContents.send("window-hidden");
   });
+  // Windows is shutting down or signing out: let it.
+  mainWindow.on("session-end", () => {
+    app.isQuitting = true;
+  });
+}
+
+// The usual menus (copy and paste need them on a Mac), with our own Quit.
+function createMenu() {
+  const quit = { label: "Quit Activity Tracker", accelerator: "CmdOrCtrl+Q", click: quitByPerson };
+  const isMac = process.platform === "darwin";
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate([
+      isMac
+        ? {
+            label: app.name,
+            submenu: [{ role: "about" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { role: "unhide" }, { type: "separator" }, quit],
+          }
+        : { label: "File", submenu: [{ role: "close" }, { type: "separator" }, quit] },
+      { role: "editMenu" },
+      { role: "viewMenu" },
+      { role: "windowMenu" },
+    ]),
+  );
 }
 
 function createTray() {
@@ -578,9 +571,7 @@ function createTray() {
       { type: "separator" },
       {
         label: "Quit",
-        click: () => {
-          app.quit();
-        },
+        click: quitByPerson,
       },
     ]),
   );
@@ -885,38 +876,121 @@ ipcMain.handle("take-screenshot", async () => {
 // token is exchanged at the Cognito Identity Pool for short-lived AWS
 // credentials that can only write into this user's own folders, so no AWS
 // keys ship with the app. Returns the shared path: <identityId>/<date>/<id>.webp
-ipcMain.handle(
-  "upload-screenshot",
-  async (_e, { region, bucket, identityPoolId, projectId, idToken, files }) => {
-    try {
+// ─── What the portal should know ────────────────────────────────────────────
+// Kept in <userData>/unsent until it's sent: events (eventQueue.js) and
+// screenshots (pictureStore.js).
+const unsentDir = path.join(app.getPath("userData"), "unsent");
+const logUnsent = (message) => void logError("unsent", message);
+const eventQueue = new EventQueue(path.join(unsentDir, "events"), { log: logUnsent });
+const pictureStore = new PictureStore(path.join(unsentDir, "pictures"), { log: logUnsent });
+
+const unsentStatus = (uid) => ({ ...eventQueue.status(uid), pictures: pictureStore.list(uid).length });
+
+ipcMain.handle("queue-add", (_e, uid, items) => {
+  eventQueue.add(uid, items);
+  return unsentStatus(uid);
+});
+ipcMain.handle("queue-status", (_e, uid) => unsentStatus(uid));
+// The computer's clock was compared with the portal's (see "portal-time").
+ipcMain.handle("queue-checked", (_e, uid, diff) => {
+  eventQueue.checked(uid, diff);
+  pictureStore.checked(uid, diff);
+});
+ipcMain.handle("picture-add", (_e, uid, item, files) => {
+  const day = new Date(item.event.shot.at).toISOString().slice(0, 10);
+  pictureStore.add(uid, { file: crypto.randomUUID(), day, item }, files);
+  return unsentStatus(uid);
+});
+
+// Seconds since the computer started. Unlike the clock, changing the time
+// doesn't change it, and unlike a timer it also runs during sleep.
+ipcMain.on("uptime", (event) => {
+  event.returnValue = os.uptime();
+});
+
+// The portal's time, from the header of a small file on its CDN (no function
+// runs and nothing is read). In whole seconds, which is enough.
+ipcMain.handle("portal-time", async () => {
+  const askedAt = Date.now();
+  try {
+    const res = await fetch(`${PORTAL_URL}/robots.txt?t=${askedAt}`, { method: "HEAD", cache: "no-store", signal: AbortSignal.timeout(8000) });
+    const ms = Date.parse(res.headers.get("date") || "");
+    if (!Number.isFinite(ms)) return { ok: false };
+    return { ok: true, diff: Math.round(ms + 500 - (askedAt + Date.now()) / 2) };
+  } catch {
+    return { ok: false };
+  }
+});
+
+async function postEvents(idToken, events) {
+  try {
+    const res = await fetch(`${PORTAL_URL}/api/tracker/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${idToken}`, "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ events }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const body = await res.json().catch(() => null);
+    // A sign-in page of a hotel or office network also answers 200.
+    if (res.ok && !Array.isArray(body?.accepted)) return { ok: false, offline: true };
+    return { ok: res.ok, status: res.status, body };
+  } catch {
+    return { ok: false, offline: true };
+  }
+}
+
+// Uploads one screenshot's sizes to the person's own place in S3.
+function uploader({ region, bucket, identityPoolId, projectId, idToken }) {
+  let ready = null;
+  return async ({ file, day, files }) => {
+    ready ??= (async () => {
       const credentials = await fromCognitoIdentityPool({
         client: new CognitoIdentityClient({ region }),
         identityPoolId,
         logins: { [`securetoken.google.com/${projectId}`]: idToken },
       })();
-      const day = new Date().toISOString().slice(0, 10);
-      const s3Path = `${credentials.identityId}/${day}/${crypto.randomUUID()}.webp`;
-      const s3 = new S3Client({ region, credentials });
-      await Promise.all(
-        files.map(({ version, bytes }) =>
-          s3.send(
-            new PutObjectCommand({
-              Bucket: bucket,
-              Key: `${version}/${s3Path}`,
-              Body: Buffer.from(bytes),
-              ContentType: "image/webp",
-              CacheControl: "private, max-age=31536000, immutable",
-            }),
-          ),
+      return { s3: new S3Client({ region, credentials }), folder: credentials.identityId };
+    })();
+    const { s3, folder } = await ready;
+    const key = (version) => `${version}/${folder}/${day}/${file}.webp`;
+    await Promise.all(
+      files.map(({ version, bytes }) =>
+        s3.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: key(version),
+            Body: bytes,
+            ContentType: "image/webp",
+            CacheControl: "private, max-age=31536000, immutable",
+          }),
         ),
-      );
-      return { s3Path };
+      ),
+    );
+    return Object.fromEntries(files.map(({ version }) => [version, key(version)]));
+  };
+}
+
+// Sends what's waiting: events, then screenshots, then their events.
+ipcMain.handle("send-unsent", async (_e, { uid, idToken, alive, s3 }) => {
+  const post = (events) => postEvents(idToken, events);
+  const result = await eventQueue.send(uid, post, alive);
+  if (result.ok && pictureStore.list(uid).length) {
+    try {
+      await pictureStore.send(uid, uploader({ ...s3, idToken }), eventQueue);
     } catch (error) {
-      await logError("upload-screenshot", error);
-      throw new Error(`Upload failed: ${error?.message || String(error)}`);
+      result.ok = false;
+      result.code = "pictures";
+      result.message = error?.message || String(error);
+      void logError("upload-screenshot", error);
     }
-  },
-);
+    const more = await eventQueue.send(uid, post);
+    result.covered = Math.max(result.covered, more.covered);
+    result.life = Math.max(result.life, more.life);
+    Object.assign(result.days, more.days);
+    if (!more.ok) Object.assign(result, { ok: false, code: more.code, status: more.status });
+  }
+  return { ...result, unsent: unsentStatus(uid) };
+});
 
 // Determine *why* activity detection failed by checking the actual OS
 // permission state, instead of fragile string-matching on the error message.
@@ -1049,32 +1123,6 @@ ipcMain.handle("tracker-week", async (_e, idToken) => {
   }
 });
 
-// Sends one event (timer.started, manual_time.created, manual_time.deleted)
-// to the portal, which posts it to the person's Discord channel. Called after
-// the change is saved to Firebase; a failure never affects tracking.
-ipcMain.handle("tracker-event", async (_e, idToken, event) => {
-  if (typeof idToken !== "string" || !idToken) return { ok: false, code: "signed_out" };
-  if (!event || typeof event.type !== "string") return { ok: false, code: "bad_event" };
-  try {
-    const res = await fetch(`${PORTAL_URL}/api/tracker/events`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${idToken}`,
-        "content-type": "application/json",
-        accept: "application/json",
-      },
-      body: JSON.stringify(event),
-      signal: AbortSignal.timeout(10000),
-    });
-    const body = await res.json().catch(() => null);
-    if (res.ok) return { ok: true, sent: body?.sent === true, reason: body?.reason };
-    return { ok: false, status: res.status, code: "error", message: body?.message || `HTTP ${res.status}` };
-  } catch (error) {
-    await logError("tracker-event", error);
-    return { ok: false, code: "offline", message: error?.message || "Network error" };
-  }
-});
-
 ipcMain.handle("app-version", () => app.getVersion());
 
 ipcMain.handle("store-get", (_e, key) => store.get(key) ?? null);
@@ -1100,20 +1148,10 @@ ipcMain.handle("log-event", async (_e, scope, message) => {
 });
 
 // Relaunch the app so a freshly granted Screen Recording permission takes
-// effect. Route through the normal pre-quit flow so any active session is
-// safely ended/persisted first, then app.relaunch() spawns a new instance
-// once this one quits.
-ipcMain.handle("relaunch-app", async () => {
-  try {
-    app.relaunch();
-    await runPreQuitFlow();
-    return true;
-  } catch (error) {
-    console.error("Failed to relaunch app:", error);
-    app.relaunch();
-    app.exit(0);
-    return false;
-  }
+// effect. Work that was running goes on after it.
+ipcMain.handle("relaunch-app", () => {
+  app.relaunch();
+  app.quit();
 });
 
 ipcMain.handle("get-last-error", () => lastError);
@@ -1153,15 +1191,14 @@ ipcMain.handle("check-for-updates", async () => {
   return Boolean(result);
 });
 
-ipcMain.handle("session-end-confirmed", () => {
-  console.log("Renderer confirmed session saved to Firebase");
-});
-
 ipcMain.handle("quit-and-install", async () => {
   try {
+    // The updater closes the window before it quits: don't hide it then.
+    app.isQuitting = true;
     autoUpdater.quitAndInstall();
     return true;
   } catch (error) {
+    app.isQuitting = false;
     console.error("Failed to quit and install update:", error);
     return false;
   }
@@ -1197,6 +1234,7 @@ app.whenReady().then(() => {
     enableAutoLaunch();
   }
 
+  createMenu();
   createWindow();
   configureAutoUpdates();
   if (!isDev) {
@@ -1204,16 +1242,10 @@ app.whenReady().then(() => {
   }
 });
 
-app.on("before-quit", (event) => {
+app.on("before-quit", () => {
   clearInterval(updateCheckInterval);
   updateCheckInterval = null;
-
-  if (app.isQuitting || hasHandledPreQuit || isCloseFlowInProgress) {
-    return;
-  }
-
-  event.preventDefault();
-  void runPreQuitFlow();
+  app.isQuitting = true;
 });
 
 app.on("window-all-closed", () => {});
@@ -1239,19 +1271,3 @@ for (const eventName of [
 ]) {
   powerMonitor.on(eventName, () => sendPowerMonitorEvent(eventName));
 }
-
-// macOS and Linux: ask the system to wait while the session is ended at the
-// shutdown time, then quit. (This used to mark the quit as handled before
-// running it, so the session was never ended and the app just quit.)
-// Windows has no such event in this Electron version; there the heartbeat
-// covers it, and the next start writes the final end.
-const SHUTDOWN_SAVE_TIMEOUT_MS = 8000;
-powerMonitor.on("shutdown", (event) => {
-  if (app.isQuitting || hasHandledPreQuit || isCloseFlowInProgress) {
-    return;
-  }
-
-  event.preventDefault();
-  store.set("pendingSessionEndAtMs", Date.now());
-  void runPreQuitFlow(SHUTDOWN_SAVE_TIMEOUT_MS);
-});

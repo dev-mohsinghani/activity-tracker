@@ -1,8 +1,9 @@
 # Activity Tracker
 
 An Electron desktop app that tracks work sessions with periodic screenshots,
-active-app/window detection, and idle detection. Auth and storage are backed by
-Firebase; screenshots are uploaded to a private Amazon S3 bucket.
+active-app/window detection, and idle detection. People sign in with Firebase;
+their work is sent to the portal as events, and screenshots are uploaded to a
+private Amazon S3 bucket.
 
 ## Requirements (macOS)
 
@@ -37,8 +38,31 @@ panel on the dashboard, and is written to a log file you can open with the
   (Firebase local persistence) and to prefill your email next time.
   **Your password is never stored.**
 - Unticking it signs you out when the app closes and clears the saved email.
-- There is **no timed auto-logout.** Sessions roll over at 23:59 (a new session
-  starts at 00:00), but you are never logged out on a timer.
+- There is **no timed auto-logout.**
+
+## How work is kept and sent
+
+- `workLog.js` holds the rules of the timer and one note saved on the computer:
+  **running, paused or stopped**. It is saved on every change and every 15
+  seconds. Every way of starting, stopping and leaving goes through it.
+- Every change is an **event** for the portal (`POST /api/tracker/events`).
+  `eventQueue.js` saves it on disk first and sends it when there's internet;
+  `pictureStore.js` does the same for screenshots (up to 300). What the portal
+  refuses is kept and shown. The portal is the only one that writes the records.
+- A **shutdown, restart, crash, sleep or update** isn't handled specially, so it
+  is the same on Mac and Windows. When the app opens or the computer wakes:
+
+  | The note says | Same day | New day |
+  |---|---|---|
+  | Running | ended at the last save, goes on at the first input | the same, and asks "Still working on this?" |
+  | Paused | still paused | ended, waits for Start |
+  | Stopped | waits for Start | waits for Start |
+
+- **Closing the window** hides it and tracking goes on. **Quit** in the
+  tracker's own menus ends the work, like End.
+- Work past midnight is split there. Nobody there at midnight: the new day
+  starts when they're back.
+- Times are in the portal's time, so a wrong computer clock doesn't matter.
 
 ## Idle detection
 
@@ -46,18 +70,17 @@ Idle detection is **purely input-based** — it reacts to keyboard and mouse
 activity only. It has no awareness of what is on screen or whether audio/video
 is playing.
 
-- **Threshold:** **15 minutes** of no keyboard/mouse input.
+- **Threshold:** **15 minutes** of no keyboard/mouse input, unless an admin sets
+  another limit for the person in the portal.
 - **Signal:** `powerMonitor.getSystemIdleTime()` on macOS/Linux (seconds since
   last input); on Windows the equivalent via `GetLastInputInfo`.
 - **Polling:** the renderer checks idle time every **10 seconds** while a
   session is active.
-- **Auto-pause:** at ≥ 15 minutes idle the session pauses, screenshots stop, and
-  the away time is counted as idle.
-- **Auto-resume:** the first keyboard/mouse input resumes the session and the
-  full away duration is recorded as idle.
-- **Power events:** `suspend`, `lock-screen`, and `display-sleep` pause
-  immediately (before the 15-minute mark); `resume`, `unlock-screen`, and
-  `display-on` resume.
+- **Idle:** from the last input, the time counts as idle. The timer goes on.
+- **Back:** the first keyboard/mouse input makes it active again.
+- **Power events:** `lock-screen` and `display-sleep` start idle time
+  immediately; `unlock-screen` and `display-on` end it. Time the computer is
+  asleep isn't counted at all.
 - **Reported time:** active time = elapsed − idle. "Today's Active Time"
   excludes idle periods.
 
@@ -66,8 +89,7 @@ is playing.
 Because detection only watches keyboard/mouse input, **watching a long video
 with no input is treated as idle after 15 minutes**, even though you are
 actively watching. For example, a 30-minute tutorial watched without touching
-the mouse or keyboard will be marked idle at the 15-minute point and the session
-will pause.
+the mouse or keyboard will be marked idle at the 15-minute point.
 
 **Workaround:** move the mouse or press a key occasionally during long videos to
 stay counted as active.
@@ -77,7 +99,11 @@ stay counted as active.
 ```bash
 npm install
 npm start
+npm test
 ```
+
+The tests use a short stand-in for the portal. To run them against the portal's
+own rules: `PORTAL_RULES=<path to items-vuejs>/utils/personDay.ts npm test`.
 
 ## Design check
 
