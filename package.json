@@ -1,15 +1,16 @@
 {
   "name": "employee-tracker",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "description": "Employee activity tracker with screenshot monitoring",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/session.test.mjs",
+    "test": "node --test test/*.test.mjs",
     "dist": "electron-builder --publish never",
     "dist:win": "electron-builder --win --publish always",
     "dist:mac": "electron-builder --mac --publish always",
-    "dist:linux": "electron-builder --linux --publish always"
+    "dist:linux": "electron-builder --linux --publish always",
+    "dist:dev": "node scripts/set-flavor.mjs dev && electron-builder --config electron-builder.dev.yml --publish never; node scripts/set-flavor.mjs prod"
   },
   "keywords": [],
   "author": {

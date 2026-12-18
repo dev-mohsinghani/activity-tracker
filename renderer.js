@@ -2,24 +2,14 @@ import {
   loginUser,
   logoutUser,
   onAuthChange,
-  saveScreenshot,
-  createSession,
-  endSession,
-  getTodaySessionsSummary,
-  updateUserStatus,
+  endOldSession,
   TRACKER_SETTINGS_DEFAULTS,
   watchTrackerSettings,
-  getManualTimeForDay,
-  addManualTime,
-  deleteManualTime,
-  saveSessionSegments,
-  saveSessionHeartbeat,
-  saveSessionTask,
-  watchRemovedTimeForDay,
 } from "./firebase.js";
-import { uploadScreenshot } from "./screenshotStorage.js";
-import { applyManualOverride, mergeWindows } from "./manualOverride.js";
+import { mergeWindows } from "./manualOverride.js";
 import { createTicketPicker } from "./ticketPicker.js";
+import { clock, daysFromWeek, hm, t12, targets } from "./targets.js";
+import { firebaseConfig, IS_DEV_BUILD, s3Config } from "./config.js";
 import {
   dayKey,
   isNote,
@@ -30,28 +20,16 @@ import {
   taskSnapshot,
   ticketChanged,
 } from "./tickets.js";
+import { createWorkLog, dayStart } from "./workLog.js";
 
 let currentUser = null;
-let currentSessionId = null;
-let sessionStartTime = null;
-let sessionStartedAtMs = null;
-let elapsedBeforePauseMs = 0;
-let totalIdleMs = 0;
+// What the timer is doing (workLog.js). Saved on this computer every 15
+// seconds and on every change; each change is also an event for the portal.
+let work = null;
 let timerInterval = null;
 let screenshotTimeout = null;
-let midnightTimeout = null;
-let newSessionTimeout = null;
-let sessionPersistInterval = null;
-let isIdle = false;
 let idlePollInterval = null;
-let isSessionPaused = false;
-let pausedDueToIdle = false;
-let idleResumeInProgress = false;
-let todayEndedSeconds = 0;
-let todayIdleSeconds = 0;
-// Today's tracker sessions as { id, start, end, activeMs, idleMs, segments }.
-let todaySessions = [];
-// Today's manual time entries: [{ id, start: Date, end: Date, minutes, note }].
+// Today's manual time entries: [{ id, start: Date, end: Date, minutes, note, t }].
 let manualEntries = [];
 
 // The Linear ticket being worked on ("Working on" menu), or a note when there
@@ -75,73 +53,214 @@ let ticketsLoading = false;
 let ticketsError = null;
 let deviceId = null;
 let appVersion = null;
-// The ticket the running session last recorded (sessions/{id}.taskId).
-let sessionTaskId = null;
 
-// Active/idle blocks of the current session, so manual time can replace the
-// exact minutes it covers: [{ k: "a" | "i", s, e, t }] in ms. `t` is the
-// Linear ticket (issue id) the block was worked on; picking another ticket
-// starts a new block. Paused time has no block. Saved with the session
-// (sessions/{id}.segments).
-let segmentLog = [];
-let openSegment = null;
+const working = () => !!work && work.state.status !== "stopped";
+const paused = () => work?.state.status === "paused";
+const isIdle = () => work?.state.open?.k === "i";
 
-const currentTaskId = () => selectedTicket?.id || null;
+// ─── The clock ──────────────────────────────────────────────────────────────
+// Times are in the portal's time: this computer's clock plus `clockOffset`.
+// The portal is asked once each time the app opens. A clock changed while the
+// app runs is noticed by the time since the computer started, which doesn't
+// change with it (and, unlike a timer, goes on during sleep).
+const CLOCK_SLACK_MS = 30 * 1000; // small differences don't matter
+let clockOffset = 0;
+let clockChecked = false;
+let bootAtMs = null;
+let lastDiff = 0;
+const now = () => Date.now() + clockOffset;
 
-function closeSegment(endMs) {
-  if (!openSegment) return;
-  const e = Math.max(openSegment.s, Math.round(endMs));
-  if (e > openSegment.s) {
-    segmentLog.push({
-      k: openSegment.k,
-      s: openSegment.s,
-      e,
-      ...(openSegment.t ? { t: openSegment.t } : {}),
+function noticeClockChange() {
+  const uptime = Number(window.tracker.uptimeSeconds?.());
+  if (!Number.isFinite(uptime)) return;
+  const bootAt = Date.now() - uptime * 1000;
+  if (bootAtMs !== null && Math.abs(bootAt - bootAtMs) > CLOCK_SLACK_MS) {
+    clockOffset -= bootAt - bootAtMs;
+    void window.tracker.logEvent?.("clock", `the computer's clock changed by ${Math.round((bootAt - bootAtMs) / 1000)}s`);
+    void window.tracker.storeSet("clockOffset", clockOffset);
+  }
+  bootAtMs = bootAt;
+}
+
+// Before anything is sent: compares the clocks, and moves what was noted since
+// the app opened, once. After that a saved time never changes.
+async function checkClock() {
+  if (clockChecked) return true;
+  const answer = await window.tracker.portalTime();
+  if (!answer?.ok) return false;
+  if (clockChecked) return true;
+  const off = answer.diff - clockOffset;
+  lastDiff = Math.abs(off) > CLOCK_SLACK_MS ? off : 0;
+  saveWork(); // what's noted so far goes to the queue first, then it's moved
+  clockOffset += lastDiff;
+  clockChecked = true;
+  if (lastDiff) void window.tracker.logEvent?.("clock", `off by ${Math.round(lastDiff / 1000)}s from the portal's`);
+  void window.tracker.storeSet("clockOffset", clockOffset);
+  if (currentUser) {
+    void window.tracker.queueChecked(currentUser.uid, lastDiff);
+    work?.shift(lastDiff);
+    saveWork();
+  }
+  return true;
+}
+
+// ─── Saving and sending ─────────────────────────────────────────────────────
+// Everything goes to this computer first, then to the portal.
+const ALIVE_AFTER_MS = 10 * 60 * 1000;
+const RETRY_MS = [15e3, 30e3, 60e3, 2 * 60e3, 5 * 60e3];
+let unsent = { waiting: 0, pieces: [], pictures: 0, refused: [] };
+let sending = null;
+let sendAgain = false;
+let retries = 0;
+let retryTimer = null;
+let sendFailed = ""; // why the last try didn't work: "offline", "error", …
+let lastLifeMs = 0; // when the portal last heard that this timer runs
+
+// The portal's numbers for today, from its last answer: { uid, date, active,
+// covered, atMs }. `covered`: how far this computer's work is in them.
+let portalDay = null;
+
+const addToQueue = (items) => {
+  const { uid } = currentUser;
+  return window.tracker.queueAdd(uid, items).then((status) => {
+    if (currentUser?.uid !== uid) return;
+    setUnsent(status);
+  });
+};
+
+// The events first, then the note: if the app dies in between, a block is
+// sent twice at most, never lost.
+function saveWork() {
+  if (!work || !currentUser) return;
+  const items = work.take();
+  if (items.length) {
+    void addToQueue(items);
+    sendSoon();
+  }
+  void window.tracker.storeSet("work", work.state);
+}
+
+let sendSoonTimer = null;
+function sendSoon() {
+  clearTimeout(sendSoonTimer);
+  sendSoonTimer = setTimeout(() => void sendUnsent(), 300);
+}
+
+function sendUnsent({ alive = null } = {}) {
+  if (sending) {
+    sendAgain = true;
+    return sending;
+  }
+  sending = sendOnce(alive)
+    .catch((err) => {
+      console.error("Sending failed:", err);
+      return { ok: false, code: "error" };
+    })
+    .then((result) => {
+      sending = null;
+      clearTimeout(retryTimer);
+      sendFailed = result.ok ? "" : result.code || "error";
+      if (result.ok) {
+        retries = 0;
+        if (sendAgain) {
+          sendAgain = false;
+          return sendUnsent();
+        }
+      } else if (currentUser) {
+        sendAgain = false;
+        retryTimer = setTimeout(() => void sendUnsent({ alive: dueAlive() }), RETRY_MS[Math.min(retries++, RETRY_MS.length - 1)]);
+      }
+      renderSync();
+      return result;
     });
+  return sending;
+}
+
+async function sendOnce(alive) {
+  const user = currentUser;
+  if (!user) return { ok: true };
+  const offline = { ok: false, code: "offline" };
+  if (!(await closeOldSession(user.uid))) return offline;
+  if (!(await checkClock())) return offline;
+  let result = offline;
+  for (const fresh of [false, true]) {
+    let idToken;
+    try {
+      idToken = await user.getIdToken(fresh);
+    } catch {
+      return offline;
+    }
+    result = await window.tracker.sendUnsent({
+      uid: user.uid,
+      idToken,
+      alive,
+      s3: { ...s3Config, projectId: firebaseConfig.projectId },
+    });
+    if (result.code !== "signed_out") break; // else once more with a new sign-in
   }
-  openSegment = null;
-}
-
-function openSegmentAt(kind, startMs) {
-  let s = Math.round(startMs);
-  if (openSegment) {
-    // A backdated start (e.g. idle since the last input) never reaches before
-    // the block it ends.
-    s = Math.max(s, openSegment.s);
-    closeSegment(s);
+  if (currentUser?.uid !== user.uid) return { ok: true };
+  if (!result.ok && result.code !== "offline") {
+    void window.tracker.logEvent?.("send", `not sent: ${result.code} ${result.status || ""} ${result.message || ""}`);
   }
-  const t = currentTaskId();
-  openSegment = t ? { k: kind, s, t } : { k: kind, s };
+  applyAnswer(result);
+  return result;
 }
 
-function beginSegments(startMs) {
-  segmentLog = [];
-  openSegment = null;
-  openSegmentAt("a", startMs);
+function setUnsent(status) {
+  if (!status) return;
+  const before = unsent.refused.length;
+  unsent = status;
+  if (unsent.refused.length !== before) renderRefused();
+  renderSync();
 }
 
-function currentSegments(nowMs = Date.now()) {
-  return openSegment
-    ? [...segmentLog, { ...openSegment, e: Math.max(openSegment.s, nowMs) }]
-    : [...segmentLog];
+function applyAnswer(result) {
+  if (result.life) lastLifeMs = Math.max(lastLifeMs, result.life);
+  const today = getPkDateString(new Date(now()));
+  const covered = Math.max(result.covered || 0, portalDay?.covered || 0);
+  const day = result.days?.[today];
+  if (day) {
+    portalDay = { uid: currentUser.uid, date: today, active: day.active, covered, atMs: Date.now() };
+    if (!result.unsent?.waitingManual) setManualEntries(today, day.manualEntries.map((m) => ({ id: m.id, start: m.s, end: m.e, note: m.note, t: m.t })));
+  } else if (portalDay) portalDay.covered = covered;
+  // An entry the portal refused doesn't count (its time shows as not sent).
+  const gone = new Set((result.unsent?.refused || []).map((r) => r.entry).filter(Boolean));
+  if (manualEntries.some((m) => gone.has(m.id))) setManualEntries(manualDate, manualEntries.filter((m) => !gone.has(m.id)));
+  if (result.covered || day) void window.tracker.storeSet("portalDay", portalDay);
+  setUnsent(result.unsent);
+  renderTodayTotalTime();
 }
 
-function syncSegments() {
-  if (currentSessionId) void saveSessionSegments(currentSessionId, currentSegments());
-}
+window.addEventListener("online", () => {
+  retries = 0;
+  void sendUnsent();
+});
 
-// Heartbeat every 2 minutes while a session is open: running, idle or paused.
-// When the PC shuts down, the battery dies or the app is killed, the beats
-// stop and the portal shows the session as ended at the last one (after 10
-// minutes of silence) instead of running until the app starts again.
-const HEARTBEAT_MS = 2 * 60 * 1000;
-function sendHeartbeat() {
-  if (currentSessionId) void saveSessionHeartbeat(currentSessionId, currentSegments());
+// Every 15 seconds while signed in: saves the note, and notices midnight and
+// time the computer was asleep.
+const TICK_MS = 15 * 1000;
+function tick() {
+  if (!work || !currentUser || restoring) return;
+  noticeClockChange();
+  const what = work.tick(now());
+  if (what) {
+    saveWork();
+    afterChange();
+    if (what === "ended") forgetYesterdaysPick();
+  } else if (working()) saveWork();
+  if (work.state.away) void checkPresence();
+  else if (!sendFailed) {
+    // After a failure the retries say it.
+    const alive = dueAlive();
+    if (alive) void sendUnsent({ alive });
+  }
 }
-setInterval(sendHeartbeat, HEARTBEAT_MS);
-let idleStartedAtMs = null;
-let isAppClosingHandled = false;
-let autoRestartInProgress = false;
+// "Still here", when the portal has heard nothing for 10 minutes.
+const dueAlive = () =>
+  work && working() && !work.state.away && now() - lastLifeMs >= ALIVE_AFTER_MS ? work.alive(now()) : null;
+setInterval(tick, TICK_MS);
+
+let restoring = false;
 
 // Set by admins in the portal (trackerSettings/{uid}); defaults until loaded.
 let trackerSettings = { ...TRACKER_SETTINGS_DEFAULTS };
@@ -152,8 +271,6 @@ const getScreenshotBlockMs = () =>
 // getIdleTime() has whole-second resolution and the Windows probe takes a
 // moment, so "last input" can look a few seconds later than it really was.
 const IDLE_INPUT_TOLERANCE_MS = 5 * 1000;
-const POWER_IDLE_EVENTS = new Set(["suspend", "lock-screen", "display-sleep"]);
-const POWER_ACTIVE_EVENTS = new Set(["resume", "unlock-screen", "display-on"]);
 
 const loginView = document.getElementById("login-view");
 const dashView = document.getElementById("dashboard-view");
@@ -168,22 +285,16 @@ const stopBtn = document.getElementById("stop-btn");
 const endBtn = document.getElementById("end-btn");
 const statusText = document.getElementById("status-text");
 const todayTotalTime = document.getElementById("today-total-time");
-const todayIdleTime = document.getElementById("today-idle-time");
 const toastArea = document.getElementById("toast-area");
-const updateBanner = document.getElementById("update-banner");
-const updateMessage = document.getElementById("update-message");
-const updateHint = document.getElementById("update-hint");
-const updateProgressFill = document.getElementById("update-progress-fill");
-const updateActionBtn = document.getElementById("update-action-btn");
 const logoutBtn = document.getElementById("logout-btn");
-const permissionBanner = document.getElementById("permission-banner");
-const permissionMessage = document.getElementById("permission-message");
-const permissionActionBtn = document.getElementById("permission-action-btn");
-const permissionCloseBtn = document.getElementById("permission-close-btn");
 const rememberCheckbox = document.getElementById("remember-me");
-const diagnostics = document.getElementById("diagnostics");
-const diagnosticsText = document.getElementById("diagnostics-text");
 const openLogBtn = document.getElementById("open-log-btn");
+const $ = (id) => document.getElementById(id);
+// The Dev build says so, so it's never mistaken for the real tracker.
+if (IS_DEV_BUILD) {
+  document.title = "Activity Tracker Dev";
+  for (const id of ["dev-badge", "dev-badge-login"]) $(id).hidden = false;
+}
 const picker = createTicketPicker({
   // A row of "Today's notes" goes back to that note.
   onPick: (ticket) => void (isNote(ticket) ? pickNote(ticket.title) : pickTicket(ticket)),
@@ -213,82 +324,156 @@ const picker = createTicketPicker({
   },
 });
 let updateIsReadyToInstall = false;
-let permissionCheckInProgress = false;
+let permissionCheck = null;
 
-function showPermissionBanner({
-  message,
-  actionText = "Open Settings",
-  onAction,
-}) {
-  if (!permissionBanner || !permissionMessage) return;
-  permissionMessage.textContent = message;
-  if (permissionActionBtn) {
-    permissionActionBtn.textContent = actionText;
-    permissionActionBtn.style.display = "";
-    permissionActionBtn.onclick = async () => {
+// ─── Banner: one line under the header (design: offline, update, permission;
+// plus the last error). It takes the coaching line's place while shown. The
+// most urgent one shows: permission, offline, time not sent, update, error.
+const BANNER_ICON = {
+  offline: "M3 3l14 14M6.5 9.5A6 6 0 0 1 14 9M3 7a10 10 0 0 1 4-2.4M17 7a10 10 0 0 0-3.6-2.2M8.5 12.5a2.5 2.5 0 0 1 3 0M10 15.5h.01",
+  update: "M10 3v9M6 8l4 4 4-4M4 16h12",
+  warn: "M10 6v5M10 14h.01M8.6 3.2L2.4 14a1.6 1.6 0 0 0 1.4 2.4h12.4a1.6 1.6 0 0 0 1.4-2.4L11.4 3.2a1.6 1.6 0 0 0-2.8 0z",
+};
+const BANNER_LOOK = {
+  grey: { color: "#d4d4d8", bg: "#18181b", border: "rgba(255,255,255,0.12)" },
+  blue: { color: "#93c5fd", bg: "rgba(59,130,246,0.08)", border: "rgba(59,130,246,0.3)" },
+  amber: { color: "#fbbf24", bg: "rgba(245,158,11,0.08)", border: "rgba(245,158,11,0.3)" },
+  red: { color: "#f87171", bg: "rgba(239,68,68,0.08)", border: "rgba(239,68,68,0.3)" },
+};
+const banners = { permission: null, offline: null, refused: null, update: null, error: null };
+function setBanner(kind, value) {
+  banners[kind] = value;
+  renderBanner();
+}
+function renderBanner() {
+  const el = $("banner");
+  const b = banners.permission || banners.offline || banners.refused || banners.update || banners.error;
+  el.hidden = !b;
+  renderSync();
+  renderTargets();
+  if (!b) return;
+  const look = BANNER_LOOK[b.look];
+  el.style.background = look.bg;
+  el.style.border = `1px solid ${look.border}`;
+  el.title = b.long || "";
+  $("banner-svg").setAttribute("stroke", look.color);
+  $("banner-icon").setAttribute("d", BANNER_ICON[b.icon]);
+  $("banner-title").textContent = b.title;
+  $("banner-title").style.color = look.color;
+  if (b.text) $("banner-text").replaceChildren(" · ", b.text);
+  else $("banner-text").replaceChildren();
+  const action = $("banner-action");
+  action.hidden = !b.action;
+  action.textContent = b.action || "";
+  action.style.color = look.color;
+  action.style.border = `1px solid ${look.border}`;
+  action.disabled = false;
+  action.onclick = b.onAction || null;
+}
+
+// Header: Synced only when everything on this computer is in the portal.
+function renderSync() {
+  const waiting = unsent.waiting + unsent.pictures;
+  const [text, color, title] = banners.permission
+    ? ["Not saving", "#fbbf24", "Screen recording is off"]
+    : banners.offline || (waiting && sendFailed === "offline") // also with Wi-Fi but no internet
+      ? ["Offline", "#a1a1aa", "Saved on this computer"]
+      : waiting
+        ? ["Sending", "#a1a1aa", sendFailed ? "Saved on this computer. Trying again soon." : "Saved on this computer"]
+        : unsent.refused.length
+          ? ["Not all sent", "#fbbf24", "Some time couldn't be sent"]
+          : ["Synced", "#34d399", "Everything is saved to the portal"];
+  $("sync-text").textContent = text;
+  $("sync-dot").style.background = color;
+  $("sync-pill").style.color = color;
+  $("sync-pill").title = title;
+  $("sync-pill").style.cursor = unsent.refused.length ? "pointer" : "";
+}
+const onlineChanged = () =>
+  setBanner(
+    "offline",
+    navigator.onLine
+      ? null
+      : {
+          look: "grey",
+          icon: "offline",
+          title: "Offline",
+          text: "saved here, syncs later",
+          long: "Your time is saved on this computer and syncs to the portal when you're back online.",
+        },
+  );
+window.addEventListener("online", onlineChanged);
+window.addEventListener("offline", onlineChanged);
+
+function showPermissionBanner({ title, text, long, actionText = "Fix it", onAction }) {
+  setBanner("permission", {
+    look: "amber",
+    icon: "warn",
+    title,
+    text,
+    long,
+    action: actionText,
+    onAction: async () => {
       if (onAction) await onAction();
-    };
-  }
-  permissionBanner.classList.add("show");
+    },
+  });
 }
 
 function hidePermissionBanner() {
-  if (!permissionBanner) return;
-  permissionBanner.classList.remove("show");
-  if (permissionMessage) permissionMessage.textContent = "";
-  if (permissionActionBtn) {
-    permissionActionBtn.style.display = "none";
-    permissionActionBtn.onclick = null;
-  }
+  setBanner("permission", null);
 }
 
-function showUpdateBanner({ message, hint = "", percent = 0, ready = false }) {
-  updateMessage.textContent = message;
-  updateHint.textContent = hint;
-  updateProgressFill.style.width = `${Math.max(0, Math.min(100, Math.round(percent)))}%`;
-  updateIsReadyToInstall = ready;
-  updateActionBtn.disabled = !ready;
-  updateActionBtn.textContent = ready
-    ? "Restart & Update"
-    : "Downloading update…";
-  updateActionBtn.classList.toggle("btn-success", ready);
-  updateActionBtn.classList.toggle("btn-ghost", !ready);
-  updateBanner.classList.add("show");
+// Only once the update is downloaded: "Update 1.0.12 · session keeps running".
+function showUpdateBanner({ version }) {
+  updateIsReadyToInstall = true;
+  setBanner("update", {
+    look: "blue",
+    icon: "update",
+    title: `Update${version ? ` ${version}` : ""}`,
+    text: "session keeps running",
+    long: `Version ${version || "(new)"} is ready. Restarting takes a few seconds; your session keeps running and nothing is lost.`,
+    action: "Restart",
+    onAction: () => void restartForUpdate(),
+  });
 }
 
 function hideUpdateBanner() {
   updateIsReadyToInstall = false;
-  updateBanner.classList.remove("show");
-  updateMessage.textContent = "";
-  updateHint.textContent = "";
-  updateProgressFill.style.width = "0%";
-  updateActionBtn.disabled = true;
-  updateActionBtn.textContent = "Restart & Update";
-  updateActionBtn.classList.remove("btn-success");
-  updateActionBtn.classList.add("btn-ghost");
+  setBanner("update", null);
 }
 
-if (permissionCloseBtn) {
-  permissionCloseBtn.addEventListener("click", () => {
-    hidePermissionBanner();
-  });
+async function restartForUpdate() {
+  if (!updateIsReadyToInstall) return;
+  const action = $("banner-action");
+  action.disabled = true;
+  action.textContent = "Restarting…";
+  try {
+    const result = await window.tracker.quitAndInstall();
+    if (!result) throw new Error("quitAndInstall failed");
+  } catch (err) {
+    console.error("Update restart failed:", err);
+    showToast("Could not restart for update. Please close the app manually.");
+    renderBanner();
+  }
 }
 
+// The last error (not in the design): the same banner, with the log file.
 function showDiagnostic(message, at = new Date().toISOString()) {
-  if (!diagnostics || !diagnosticsText || !message) return;
-  const time = new Date(at).toLocaleTimeString("en-US", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: true,
+  if (!message) return;
+  const time = new Date(at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true });
+  setBanner("error", {
+    look: "red",
+    icon: "warn",
+    title: "Something went wrong",
+    text: message,
+    long: `${message} (${time})`,
+    action: "Open log",
+    onAction: () => void window.tracker.openLogFile?.(),
   });
-  diagnosticsText.textContent = `${message} — ${time}`;
-  diagnostics.hidden = false;
 }
 
 function hideDiagnostic() {
-  if (!diagnostics) return;
-  diagnostics.hidden = true;
-  if (diagnosticsText) diagnosticsText.textContent = "";
+  setBanner("error", null);
 }
 
 function friendlyScreenshotError(err) {
@@ -325,9 +510,85 @@ if (window.tracker.onDiagnostic) {
   });
 }
 
+// ─── A sheet over the window: unsent time at sign-out, time not sent ───────
+function showSheet({ title, text, lines = [], after = "", buttons }) {
+  $("notice-title").textContent = title;
+  $("notice-text").textContent = text;
+  $("notice-lines").hidden = !lines.length;
+  $("notice-lines").replaceChildren(
+    ...lines.map(([what, why]) => {
+      const row = document.createElement("div");
+      row.className = "notice-line";
+      const left = document.createElement("b");
+      left.textContent = what;
+      const right = document.createElement("span");
+      right.textContent = why;
+      row.append(left, right);
+      return row;
+    }),
+  );
+  $("notice-after").hidden = !after;
+  $("notice-after").textContent = after;
+  for (const [i, id] of ["notice-second", "notice-first"].entries()) {
+    const b = buttons[i];
+    $(id).hidden = !b;
+    if (b) {
+      $(id).textContent = b.text;
+      $(id).onclick = () => {
+        $("notice-sheet").hidden = true;
+        b.onClick?.();
+      };
+    }
+  }
+  $("notice-sheet").hidden = false;
+  (buttons[1] ? $("notice-first") : $("notice-second")).focus();
+}
+$("notice-backdrop").addEventListener("click", () => ($("notice-sheet").hidden = true));
+$("notice-sheet").addEventListener("keydown", (e) => {
+  if (e.key === "Escape") $("notice-sheet").hidden = true;
+});
+
+// Time the portal refused. It stays on this computer. The line goes away once
+// it has been read; the header keeps saying "Not all sent".
+const REFUSED_WHY = {
+  too_old: "Older than 14 days",
+  manual_off: "Manual time was turned off before this was sent",
+  overlap: "Overlaps time already saved",
+};
+let refusedRead = 0;
+const refusedMin = () => unsent.refused.reduce((n, r) => n + (r.e - r.s), 0) / 60000;
+function renderRefused() {
+  setBanner(
+    "refused",
+    unsent.refused.length > refusedRead
+      ? { look: "amber", icon: "warn", title: `${hm(refusedMin())} couldn't be sent`, action: "Details", onAction: showRefused }
+      : null,
+  );
+}
+function showRefused() {
+  const day = (ms) => {
+    const d = new Date(ms);
+    if (dayStart(ms) === dayStart(now())) return "Today";
+    return `${d.toLocaleDateString("en-GB", { weekday: "short" })} ${d.getDate()} ${d.toLocaleDateString("en-GB", { month: "short" })}`;
+  };
+  showSheet({
+    title: `${hm(refusedMin())} couldn't be sent`,
+    text: "It's kept on this computer.",
+    lines: unsent.refused.map((r) => [`${day(r.s)}, ${t12(minOfDay(r.s))} – ${t12(minOfDay(r.e))}`, REFUSED_WHY[r.reason] || "The portal couldn't read it"]),
+    after: "Tell your admin.",
+    buttons: [{ text: "Close" }],
+  });
+  refusedRead = unsent.refused.length;
+  void window.tracker.storeSet("refusedRead", { uid: currentUser?.uid, count: refusedRead });
+  renderRefused();
+}
+$("sync-pill").addEventListener("click", () => {
+  if (unsent.refused.length) showRefused();
+});
+
 function resetStuckButtons() {
   try {
-    if (!currentSessionId && startBtn && startBtn.disabled) {
+    if (!working() && startBtn && startBtn.disabled) {
       resetStartButton();
     }
   } catch (_) {}
@@ -340,11 +601,16 @@ const canStartWith = () => (noteMode ? isNote(selectedTicket) : !!selectedTicket
 
 function resetStartButton() {
   startBtn.disabled = false;
-  startBtn.textContent = canStartWith()
-    ? "▶ Start Session"
-    : noteMode
-      ? "Add a note to start"
-      : "Choose a ticket to start";
+  setStartText(
+    canStartWith()
+      ? "Start"
+      : noteMode
+        ? "Add a note to start"
+        : "Choose a ticket to start",
+  );
+}
+function setStartText(text) {
+  $("start-btn-text").textContent = text;
 }
 
 // Today's notes for the menu (newest first), as pickable rows.
@@ -364,7 +630,7 @@ function renderTicketPicker() {
     fetchedAtMs: ticketList.fetchedAtMs,
     loading: ticketsLoading,
     error: ticketsError,
-    required: !canStartWith() && !currentSessionId,
+    required: !canStartWith() && !working(),
     noteMode,
     noteText: noteDraft,
     noteEditing,
@@ -382,7 +648,7 @@ function setNoteMode(on) {
   noteAdding = false;
   noteDraft = "";
   renderTicketPicker();
-  if (!currentSessionId && !startBtn.disabled) resetStartButton();
+  if (!working() && !startBtn.disabled) resetStartButton();
   // A note that is already the task shows as a locked field; else the box.
   if (noteMode && !isNote(selectedTicket)) picker.focusNote?.();
 }
@@ -393,14 +659,14 @@ function openNewNote() {
   noteAdding = isNote(selectedTicket); // else the empty box shows anyway
   noteDraft = "";
   renderTicketPicker();
-  if (!currentSessionId && !startBtn.disabled) resetStartButton();
+  if (!working() && !startBtn.disabled) resetStartButton();
   picker.focusNote?.();
 }
 
 // Makes a confirmed note the task ("Add note", "Save", or a row of today's
 // notes). Blank or too long: nothing happens. The same text as the current
-// note: nothing is written. Running: the open block ends and a new one starts
-// on the note, one write, like a ticket switch.
+// note: nothing changes. Running: the open block ends and a new one starts
+// on the note, like a ticket switch.
 async function pickNote(text) {
   if (!currentUser) return false;
   const note = noteTask(text, currentUser.uid, Date.now());
@@ -420,17 +686,17 @@ async function pickNote(text) {
     selectedTicket.pickedDay === note.pickedDay
   ) {
     renderTicketPicker();
-    if (!currentSessionId && !startBtn.disabled) resetStartButton();
+    if (!working() && !startBtn.disabled) resetStartButton();
     return true;
   }
   selectedTicket = note;
   await saveSelectedTicket();
   renderTicketPicker();
-  if (!currentSessionId) {
+  if (!working()) {
     if (!startBtn.disabled) resetStartButton();
     return true;
   }
-  await syncSessionTask();
+  followPick();
   return true;
 }
 
@@ -438,21 +704,25 @@ function saveSelectedTicket() {
   return window.tracker.storeSet("selectedTicket", selectedTicket);
 }
 
-// What a new session records: this computer, the tracker version, and the
-// ticket it starts on. A session today keeps today's pick.
-function sessionMeta() {
-  if (selectedTicket) {
-    selectedTicket.pickedDay = dayKey(Date.now());
-    void saveSelectedTicket();
-  }
-  sessionTaskId = selectedTicket?.id || null;
-  return {
-    deviceId,
-    appVersion,
-    task: selectedTicket
-      ? { id: selectedTicket.id, snapshot: taskSnapshot(selectedTicket, Date.now()) }
-      : null,
-  };
+// The ticket or note as the portal keeps it.
+function taskFor(ticket) {
+  if (!ticket) return null;
+  const { at: _at, projectId: _p, statusType: _s, ...snapshot } = taskSnapshot(ticket, 0);
+  return { key: ticket.id, ...Object.fromEntries(Object.entries(snapshot).filter(([, v]) => v)), title: snapshot.title || "" };
+}
+
+// A pick stays for today: yesterday's isn't carried over, unless its work is.
+function keepPickToday() {
+  if (!selectedTicket) return;
+  selectedTicket.pickedDay = dayKey(now());
+  void saveSelectedTicket();
+}
+function forgetYesterdaysPick() {
+  if (!selectedTicket || selectedTicket.pickedDay === dayKey(now())) return;
+  selectedTicket = null;
+  void saveSelectedTicket();
+  renderTicketPicker();
+  if (!startBtn.disabled) resetStartButton();
 }
 
 async function pickTicket(ticket) {
@@ -468,35 +738,22 @@ async function pickTicket(ticket) {
   noteAdding = false;
   await saveSelectedTicket();
   renderTicketPicker();
-  if (!currentSessionId) {
-    // While a session is being created, setActiveUI syncs the pick after.
+  if (!working()) {
     if (!startBtn.disabled) resetStartButton();
     return;
   }
-  await syncSessionTask();
+  followPick();
 }
 
-// Makes the running session follow the picked ticket. Running or idle: the
-// open block ends now and a new one starts on the ticket. Paused: there is
-// no open block; Resume starts one on it. One write, only on a change.
-async function syncSessionTask({ force = false } = {}) {
-  if (!currentSessionId || !selectedTicket) return;
-  if (!force && sessionTaskId === selectedTicket.id) return;
-  sessionTaskId = selectedTicket.id;
-  if (openSegment && openSegment.t !== selectedTicket.id) {
-    openSegmentAt(openSegment.k, Date.now());
-  }
-  void persistSessionState();
-  try {
-    await saveSessionTask(
-      currentSessionId,
-      selectedTicket.id,
-      taskSnapshot(selectedTicket, Date.now()),
-      currentSegments(),
-    );
-  } catch (err) {
-    console.error("Failed to save the ticket on the session:", err);
-  }
+// Makes the running work follow the picked ticket: the block ends and a new
+// one starts on it. As an answer to "Still working on this?", everything since
+// the work started by itself moves to it.
+function followPick() {
+  if (!working() || !selectedTicket) return;
+  const { moved, from } = work.setTask(now(), taskFor(selectedTicket));
+  saveWork();
+  afterChange();
+  if (moved >= 60e3) showToast(`${hm(moved / 60000)} since ${t12(minOfDay(from))} moved to ${selectedTicket.identifier || "your note"}`);
 }
 
 // The open tickets from Linear, through the portal. Only reloads when asked
@@ -545,19 +802,21 @@ async function loadTickets({ force = false } = {}) {
   renderTicketPicker();
 }
 
-// A reload shows the picked ticket's newest title and status: the running
-// session's snapshot follows, so the portal shows the status it had that day.
+// A reload shows the picked ticket's newest title and status: the portal
+// gets them too, so it shows the status the ticket had that day.
 async function followSelectedTicket() {
   if (!selectedTicket || isNote(selectedTicket)) return;
   const latest = ticketList.tickets.find((t) => t.id === selectedTicket.id);
   if (!latest || !ticketChanged(selectedTicket, latest)) return;
   selectedTicket = { ...selectedTicket, ...latest };
   await saveSelectedTicket();
-  await syncSessionTask({ force: true });
+  if (!working()) return;
+  work.mention(now(), taskFor(selectedTicket));
+  saveWork();
 }
 
 // At sign-in: this computer's id, the version, the saved list and the pick.
-// Yesterday's pick is dropped unless its session is still being restored.
+// Yesterday's pick is dropped unless its work goes on.
 async function restoreTicketState(uid) {
   deviceId = await window.tracker.storeGet("deviceId");
   if (!deviceId) {
@@ -576,13 +835,10 @@ async function restoreTicketState(uid) {
       : { uid, tickets: [], fetchedAtMs: null };
   ticketsError = null;
   const saved = await window.tracker.storeGet("selectedTicket");
-  const hasSession =
-    (await window.tracker.storeGet("sessionUserId")) === uid &&
-    !!(await window.tracker.storeGet("sessionId"));
   selectedTicket =
     saved?.uid === uid &&
     saved?.id &&
-    (hasSession || saved.pickedDay === dayKey(Date.now()))
+    (working() || saved.pickedDay === dayKey(now()))
       ? saved
       : null;
   noteMode = isNote(selectedTicket);
@@ -611,71 +867,6 @@ function forgetTickets() {
   renderTicketPicker();
 }
 
-// ─── Tracker events ─────────────────────────────────────────────────────────
-// After a change is saved to Firebase, the tracker tells the portal
-// (timer.started, manual_time.created, manual_time.deleted), which posts it to
-// the person's Discord channel. Sent in the background with one retry; a
-// failure is only logged and never affects tracking.
-const EVENT_RETRY_MS = 30 * 1000;
-
-async function sendEventOnce(user, event) {
-  try {
-    const token =
-      typeof user.getIdToken === "function" ? await user.getIdToken() : "";
-    return await window.tracker.sendTrackerEvent(token, event);
-  } catch (err) {
-    return { ok: false, code: "offline", message: err?.message || "" };
-  }
-}
-
-function sendTrackerEvent(event, onSent) {
-  const user = currentUser;
-  if (!user || typeof window.tracker.sendTrackerEvent !== "function") return;
-  void (async () => {
-    let res = await sendEventOnce(user, event);
-    if (!res?.ok && res?.status !== 400) {
-      await new Promise((r) => setTimeout(r, EVENT_RETRY_MS));
-      if (currentUser?.uid !== user.uid) return; // signed out meanwhile
-      res = await sendEventOnce(user, event);
-    }
-    if (res?.ok) onSent?.(res);
-    else {
-      void window.tracker.logEvent?.(
-        "tracker-event",
-        `${event.type} not sent: ${res?.status || ""} ${res?.code || ""} ${res?.message || ""}`,
-      );
-    }
-  })();
-}
-
-// Start button: "has started work" is posted for the first start of the
-// Pakistan-time day only. The day is remembered once the portal has it, so a
-// failed send is tried again on the next Start that day.
-// The app also starts a session by itself when it reopens after the PC went
-// off with the timer running. That counts as starting work too, but only the
-// first start of the day is sent (onlyFirst), so an ordinary restart later in
-// the day stays quiet.
-async function sendTimerStarted({ onlyFirst = false } = {}) {
-  const uid = currentUser?.uid;
-  if (!uid) return;
-  const day = getPkDateString();
-  const last = await window.tracker.storeGet("workStartedDay").catch(() => null);
-  const firstOfDay = !(last && last.uid === uid && last.day === day);
-  if (onlyFirst && !firstOfDay) return;
-  sendTrackerEvent({ type: "timer.started", firstOfDay }, () => {
-    if (firstOfDay && currentUser?.uid === uid) {
-      void window.tracker.storeSet("workStartedDay", { uid, day });
-    }
-  });
-}
-
-const manualTimeEvent = (type, entry) => ({
-  type,
-  minutes: Math.max(1, Math.round(entry.minutes)),
-  note: entry.note || "",
-  date: getPkDateString(entry.start),
-});
-
 window.addEventListener("unhandledrejection", (event) => {
   const msg = event?.reason?.message || String(event?.reason || "unknown");
   console.error("Unhandled rejection:", event?.reason);
@@ -693,25 +884,6 @@ window.addEventListener("error", (event) => {
   resetStuckButtons();
 });
 
-updateActionBtn.addEventListener("click", async () => {
-  if (!updateIsReadyToInstall) return;
-
-  updateActionBtn.disabled = true;
-  updateActionBtn.textContent = "Restarting...";
-
-  try {
-    const result = await window.tracker.quitAndInstall();
-    if (!result) {
-      throw new Error("quitAndInstall failed");
-    }
-  } catch (err) {
-    console.error("Update restart failed:", err);
-    showToast("Could not restart for update. Please close the app manually.");
-    updateActionBtn.disabled = false;
-    updateActionBtn.textContent = "Restart & Update";
-  }
-});
-
 function getMissingPermissions(result) {
   const missing = [];
   if (!result?.screenRecording) missing.push("Screen Recording");
@@ -726,8 +898,14 @@ function withTimeout(promise, ms, fallbackValue) {
   ]);
 }
 
-async function checkMacOSPermissions() {
-  if (permissionCheckInProgress) return null;
+// A check that's already running is shared: Start pressed while the app opens
+// waits for it.
+function checkMacOSPermissions() {
+  permissionCheck ??= checkPermissionsOnce().finally(() => (permissionCheck = null));
+  return permissionCheck;
+}
+
+async function checkPermissionsOnce() {
   if (window.tracker.platform !== "darwin") {
     hidePermissionBanner();
     return {
@@ -738,7 +916,6 @@ async function checkMacOSPermissions() {
     };
   }
 
-  permissionCheckInProgress = true;
   try {
     const result = await withTimeout(
       window.tracker.checkPermissions(),
@@ -753,17 +930,21 @@ async function checkMacOSPermissions() {
 
     if (result?.needsRelaunch) {
       showPermissionBanner({
-        message:
-          "Screen Recording was granted but needs an app relaunch to take effect. Relaunch now so screenshots and activity tracking work.",
-        actionText: "Relaunch now",
+        title: "Relaunch needed",
+        text: "screen recording was just allowed",
+        long: "Screen Recording was granted but needs an app relaunch to take effect. Relaunch now so screenshots and activity tracking work.",
+        actionText: "Relaunch",
         onAction: async () => {
           await window.tracker.relaunchApp();
         },
       });
     } else if (missing.length > 0) {
       showPermissionBanner({
-        message: `Missing permissions: ${missing.join(" and ")}. Click below to open System Settings and grant access so screenshots and activity tracking can work.`,
-        actionText: "Open Settings",
+        // The design's wording when Screen Recording is off.
+        title: !result?.screenRecording ? "Screen recording off" : "Accessibility off",
+        text: !result?.screenRecording ? "time isn't saved" : "idle time isn't detected",
+        long: `Missing: ${missing.join(" and ")}. ${!result?.screenRecording ? "Screenshots can't be taken, so time isn't being saved. " : ""}Turn on ${missing.join(" and ")} for Activity Tracker in System Settings.`,
+        actionText: "Fix it",
         onAction: async () => {
           if (!result?.screenRecording) {
             await window.tracker.openPermissionSettings();
@@ -781,8 +962,6 @@ async function checkMacOSPermissions() {
   } catch (err) {
     console.error("Permission check failed:", err);
     return null;
-  } finally {
-    permissionCheckInProgress = false;
   }
 }
 
@@ -790,36 +969,11 @@ window.tracker.onUpdateStatus((payload) => {
   const status = payload?.status;
   if (!status) return;
 
-  if (status === "available") {
-    const version = payload?.detail ? ` v${payload.detail}` : "";
-    showUpdateBanner({
-      message: `Update${version} is available and downloading in the background.`,
-      hint: "This update will be ready to install soon.",
-      percent: 0,
-      ready: false,
-    });
-    return;
-  }
-
-  if (status === "downloading") {
-    const percent = Number(payload?.detail?.percent) || 0;
-    showUpdateBanner({
-      message: "Downloading update…",
-      hint: `${percent.toFixed(0)}% complete`,
-      percent,
-      ready: false,
-    });
-    return;
-  }
+  // Downloading happens quietly; the banner shows once it's ready.
+  if (status === "available" || status === "downloading") return;
 
   if (status === "downloaded") {
-    const version = payload?.detail ? `v${payload.detail}` : "latest";
-    showUpdateBanner({
-      message: `Update ${version} downloaded and ready to install.`,
-      hint: "Click Restart & Update to apply it now.",
-      percent: 100,
-      ready: true,
-    });
+    showUpdateBanner({ version: typeof payload?.detail === "string" ? payload.detail : "" });
     return;
   }
 
@@ -839,116 +993,210 @@ window.tracker.onUpdateStatus((payload) => {
   }
 });
 
+// Locking the screen starts idle time at the last input; unlocking ends it.
+// Going to sleep only saves the moment: what comes after is noticed on waking.
 window.tracker.onPowerEvent(async (eventName) => {
-  if (!currentSessionId) return;
-
-  if (POWER_IDLE_EVENTS.has(eventName)) {
-    if (!isIdle && !isSessionPaused) {
-      const idleSeconds = Number(await window.tracker.getIdleTime());
-      enterIdleMode(Number.isFinite(idleSeconds) ? idleSeconds * 1000 : 0);
-      showToast("Session idle detected — time will be excluded from duration.");
-    }
+  if (!working() || restoring) return;
+  if (eventName === "lock-screen" || eventName === "display-sleep") {
+    const idleSeconds = Number(await window.tracker.getIdleTime());
+    startIdle(Number.isFinite(idleSeconds) ? idleSeconds * 1000 : 0);
     return;
   }
-
-  if (POWER_ACTIVE_EVENTS.has(eventName) && isIdle && !idleResumeInProgress) {
-    idleResumeInProgress = true;
-    try {
-      exitIdleMode();
-      showToast("Session active again.");
-    } finally {
-      idleResumeInProgress = false;
-    }
+  tick();
+  if (eventName === "unlock-screen" || eventName === "display-on") {
+    if (work.state.away) {
+      if (eventName === "unlock-screen") comeBack();
+    } else if (isIdle()) endIdle();
   }
 });
 
-window.tracker.onAppClosing(async () => {
-  if (isAppClosingHandled) {
-    window.tracker.notifyAppClosingDone();
-    return;
-  }
-
-  isAppClosingHandled = true;
+// Quit from the tracker's own menu: the work ends, like End.
+window.tracker.onQuitAsked?.(async () => {
   try {
-    if (currentSessionId) {
-      await persistSessionState();
-      // Check if this is a shutdown - use shutdown timestamp if available
-      const pendingEndAtMs = Number(
-        await window.tracker.storeGet("pendingSessionEndAtMs"),
-      );
-      let sessionSaved = false;
-
-      if (Number.isFinite(pendingEndAtMs) && pendingEndAtMs > 0) {
-        // System shutdown detected - end session at shutdown time
-        sessionSaved = await recoverPendingShutdownSession(pendingEndAtMs);
-        if (sessionSaved) {
-          console.log(
-            "Session ended at system shutdown time:",
-            new Date(pendingEndAtMs).toISOString(),
-          );
-        }
-      } else {
-        // Normal close - end session at current time
-        sessionSaved = await endCurrentSession();
-      }
-      if (sessionSaved && window.tracker.invoke) {
-        await window.tracker.invoke("session-end-confirmed");
-        console.log("Session saved and confirmed before quit");
-      }
+    if (working()) {
+      endWork();
+      await withTimeout(sendUnsent(), 3000, null);
     }
-  } catch (err) {
-    console.error("Failed to end session on app close:", err);
   } finally {
-    window.tracker.notifyAppClosingDone();
+    window.tracker.quitReady();
   }
 });
 
-window.addEventListener("beforeunload", () => {
-  if (currentSessionId) {
-    void persistSessionState();
-  }
+// Closing the window hides it. Said once, so nobody thinks the work ended.
+window.tracker.onWindowHidden?.(async () => {
+  if (!working() || (await window.tracker.storeGet("hiddenTold"))) return;
+  void window.tracker.storeSet("hiddenTold", true);
+  const where = window.tracker.platform === "darwin" ? "menu bar" : "tray";
+  void window.tracker.showNotification("Still tracking", `Open the tracker from its icon in the ${where}.`);
 });
+
+// Mac: the click that brings the window to the front counts for Start only.
+let broughtToFrontAtMs = 0;
+window.addEventListener("focus", () => (broughtToFrontAtMs = Date.now()));
+document.addEventListener(
+  "click",
+  (e) => {
+    if (window.tracker.platform !== "darwin" || Date.now() - broughtToFrontAtMs > 250 || !e.detail) return;
+    if (e.target.closest?.("#start-btn, #new-session-btn")) return;
+    e.preventDefault();
+    e.stopPropagation();
+  },
+  true,
+);
 
 onAuthChange(async (user) => {
   currentUser = user;
   if (user) {
-    startTrackerSettingsWatch(user.uid);
-    if (isRecentSignIn(user)) {
-      const freshAuthTimeMs = Date.now();
-      await window.tracker.storeSet("authTimeMs", freshAuthTimeMs);
+    const { uid } = user;
+    restoring = true; // until the saved work is back, Start waits
+    startBtn.disabled = true;
+    setStartText("Restoring…");
+    try {
+      await restoreWork(uid);
+      if (currentUser?.uid !== uid) return;
       showDashboard(user);
-      await restoreTicketState(user.uid);
-      await restoreSession();
-      void loadTickets({ force: true });
-      await refreshTodayEndedSeconds();
-      renderTodayTotalTime();
-      await checkMacOSPermissions();
-      return;
+      await startTrackerSettingsWatch(uid);
+      await restoreTrackerWeek(uid);
+      await restoreTicketState(uid);
+    } finally {
+      restoring = false;
     }
-
-    const authTimeMs = await ensureAuthTimeMs();
-    showDashboard(user);
-    await restoreTicketState(user.uid);
-    await restoreSession();
+    if (currentUser?.uid !== uid) return;
+    saveWork();
+    afterChange();
+    forgetYesterdaysPickIfStopped();
+    if (work.state.away) void checkPresence();
+    void sendUnsent();
+    void loadTrackerWeek();
+    startWeekRefresh();
     void loadTickets({ force: true });
-    await refreshTodayEndedSeconds();
-    renderTodayTotalTime();
     await checkMacOSPermissions();
   } else {
     stopTrackerSettingsWatch();
     clearTimers();
-    clearSessionState();
+    clearTimeout(retryTimer);
+    work = null;
+    portalDay = null;
+    lastLifeMs = 0;
+    sendFailed = "";
+    unsent = { waiting: 0, pieces: [], pictures: 0, refused: [] };
+    refusedRead = 0;
+    setBanner("refused", null);
     forgetTickets();
-    todayEndedSeconds = 0;
-    renderTodayTotalTime();
+    stopWeekRefresh();
+    setInactiveUI();
     showLogin();
     hidePermissionBanner();
   }
 });
+const forgetYesterdaysPickIfStopped = () => {
+  if (!working()) forgetYesterdaysPick();
+};
 
-loginBtn.addEventListener("click", handleLogin);
-passInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") handleLogin();
+// Brings back what this computer knows: the clock, the timer's note, what's
+// waiting to be sent and today's numbers. Work that was running ended when it
+// was last saved; it goes on when the person is there (checkPresence).
+async function restoreWork(uid) {
+  if (!clockChecked) clockOffset = Number(await window.tracker.storeGet("clockOffset")) || 0;
+  noticeClockChange();
+  deviceId = await window.tracker.storeGet("deviceId");
+  if (!deviceId) {
+    deviceId = crypto.randomUUID();
+    await window.tracker.storeSet("deviceId", deviceId);
+  }
+  appVersion = (await window.tracker.getAppVersion?.().catch(() => null)) || null;
+  // With internet the clock is right before anything is noted.
+  await withTimeout(checkClock(), 5000, false);
+  const make = (who, saved) => createWorkLog({ uid: who, saved, device: deviceId, app: appVersion, newId: () => crypto.randomUUID() });
+
+  const saved = await window.tracker.storeGet("work");
+  if (saved?.uid && saved.uid !== uid && saved.status !== "stopped") {
+    // Someone else's work was left running here: ended for them.
+    const theirs = make(saved.uid, saved);
+    if (clockChecked) theirs.shift(lastDiff);
+    theirs.reopen(now());
+    theirs.end(now());
+    await window.tracker.queueAdd(saved.uid, theirs.take());
+  }
+  const mine = make(uid, saved);
+  await adoptOldSession(uid, mine);
+  if (clockChecked) {
+    // Times noted before the app closed, with the clock still unchecked.
+    mine.shift(lastDiff);
+    void window.tracker.queueChecked(uid, lastDiff);
+  }
+  mine.reopen(now());
+  work = mine;
+
+  const day = await window.tracker.storeGet("portalDay");
+  portalDay = day?.uid === uid ? day : null;
+  const read = await window.tracker.storeGet("refusedRead");
+  refusedRead = read?.uid === uid ? read.count : 0;
+  setUnsent(await window.tracker.queueStatus(uid));
+  renderRefused();
+}
+
+// ─── The day of the update ──────────────────────────────────────────────────
+// A tracker up to 1.0.12 that was cut off left an open session in Firestore.
+// It's ended there the way that tracker would have, and nothing new is sent
+// before that's done: the portal brings the old part in with the first event.
+const OLD_KEYS = [
+  "sessionId", "sessionStartTime", "sessionStartedAtMs", "sessionUserId", "sessionElapsedMs", "sessionIdleMs",
+  "sessionPaused", "sessionPersistedAtMs", "sessionSegments", "pendingSessionEndAtMs", "workStartedDay",
+];
+let oldSession = null; // { uid, id, data }
+
+async function adoptOldSession(uid, log) {
+  const [id, owner, startedAt, savedAt, pendingEnd, segments, wasPaused, elapsed, idle, adopted] = await Promise.all(
+    ["sessionId", "sessionUserId", "sessionStartedAtMs", "sessionPersistedAtMs", "pendingSessionEndAtMs", "sessionSegments", "sessionPaused", "sessionElapsedMs", "sessionIdleMs", "oldSessionAdopted"].map((k) => window.tracker.storeGet(k)),
+  );
+  oldSession = null;
+  if (!id || owner !== uid || !Number(startedAt)) return;
+  const start = Number(startedAt);
+  // Sessions ended at 23:59:59 of the day they started.
+  const lastMoment = dayStart(start + 36 * 3600e3 - (start - dayStart(start))) - 1;
+  const end = Math.min(...[Number(savedAt), Number(pendingEnd), lastMoment].filter((x) => x > start), lastMoment);
+  const blocks = [...(segments?.log || []), ...(segments?.open ? [{ ...segments.open, e: end }] : [])]
+    .filter((b) => b.s < end)
+    .map((b) => ({ ...b, e: Math.min(b.e, end) }))
+    .filter((b) => b.e > b.s);
+  const seconds = (k) => Math.floor(blocks.filter((b) => b.k === k).reduce((n, b) => n + (b.e - b.s), 0) / 1000);
+  const idleS = blocks.length ? seconds("i") : Math.floor((Number(idle) || 0) / 1000);
+  oldSession = {
+    uid,
+    id,
+    data: {
+      startTime: new Date(start),
+      endTime: new Date(end),
+      duration: blocks.length ? seconds("a") : Math.max(0, Math.floor((Number(elapsed) || 0) / 1000) - idleS),
+      idleTime: idleS,
+      ...(blocks.length ? { segments: blocks } : {}),
+    },
+  };
+  if (adopted === id) return;
+  log.adopt(end, !!wasPaused);
+  await window.tracker.storeSet("work", log.state);
+  await window.tracker.storeSet("oldSessionAdopted", id);
+}
+
+async function closeOldSession(uid) {
+  if (!oldSession || oldSession.uid !== uid) return true;
+  const { id, data } = oldSession;
+  // Offline, Firestore's write waits without an answer: try again later.
+  const done = await withTimeout(endOldSession(id, data).then(() => true), 15000, false).catch((err) => {
+    console.error("Failed to end the old session:", err);
+    return false;
+  });
+  if (!done) return false;
+  for (const key of OLD_KEYS) await window.tracker.storeSet(key, null);
+  oldSession = null;
+  return true;
+}
+
+// The form's Sign in button and Enter in either field.
+$("login-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  void handleLogin();
 });
 
 async function handleLogin() {
@@ -963,11 +1211,10 @@ async function handleLogin() {
 
   loginError.textContent = "";
   loginBtn.disabled = true;
-  loginBtn.textContent = "Logging in\u2026";
+  loginBtn.textContent = "Signing in\u2026";
 
   try {
     await loginUser(email, password, remember);
-    await window.tracker.storeSet("authTimeMs", Date.now());
     // Persist the preference and the email only \u2014 never the password.
     await window.tracker.storeSet("rememberMe", remember);
     await window.tracker.storeSet("savedEmail", remember ? email : null);
@@ -975,649 +1222,184 @@ async function handleLogin() {
     loginError.textContent = friendlyAuthError(err);
   } finally {
     loginBtn.disabled = false;
-    loginBtn.textContent = "Login";
+    loginBtn.textContent = "Sign in";
   }
 }
 
+// Time on this computer that the portal doesn't have yet, in minutes.
+function unsentMin() {
+  const covered = portalDay?.covered || 0;
+  const pieces = [...unsent.pieces];
+  const open = work?.state.open;
+  if (open && !pieces.some((p) => p.s === open.s)) pieces.push({ s: open.s, e: now() });
+  return pieces.reduce((n, p) => n + Math.max(0, p.e - (p.manual ? p.s : Math.max(p.s, covered))), 0) / 60000;
+}
+
 logoutBtn.addEventListener("click", async () => {
+  logoutBtn.disabled = true;
+  // Say "still here" first: it shows whether the portal can be reached.
+  const result = await withTimeout(sendUnsent({ alive: working() ? work.alive(now()) : null }), 6000, { ok: false });
+  logoutBtn.disabled = false;
+  if (result.ok && !unsent.waiting && !unsent.pictures) {
+    await signOutNow();
+    return;
+  }
+  const min = unsentMin();
+  showSheet({
+    title: min >= 1 ? `${hm(min)} not sent yet` : "Not everything is sent yet",
+    text: "It stays on this computer. Sign in here within 14 days to send it.",
+    buttons: [{ text: "Sign out", onClick: () => void signOutNow() }, { text: "Stay signed in" }],
+  });
+});
+
+async function signOutNow() {
+  if (working()) {
+    endWork();
+    await withTimeout(sendUnsent(), 5000, null);
+  }
   try {
-    if (currentSessionId) {
-      await endCurrentSession();
+    for (const key of ["selectedTicket", "linearTickets", "todayNotes", "trackerWeek", "portalDay"]) {
+      await window.tracker.storeSet(key, null);
     }
-  } catch (err) {
-    console.error("Failed to finish session before logout:", err);
-  }
-
-  try {
-    await window.tracker.storeSet("authTimeMs", null);
-    await window.tracker.storeSet("sessionId", null);
-    await window.tracker.storeSet("sessionStartTime", null);
-    await window.tracker.storeSet("sessionStartedAtMs", null);
-    await window.tracker.storeSet("sessionUserId", null);
-    await window.tracker.storeSet("sessionElapsedMs", null);
-    await window.tracker.storeSet("sessionIdleMs", null);
-    await window.tracker.storeSet("sessionPaused", null);
-    await window.tracker.storeSet("sessionPersistedAtMs", null);
-    await window.tracker.storeSet("sessionSegments", null);
-    await window.tracker.storeSet("pendingSessionEndAtMs", null);
-    await window.tracker.storeSet("selectedTicket", null);
-    await window.tracker.storeSet("linearTickets", null);
-    await window.tracker.storeSet("todayNotes", null);
-  } catch (err) {
-    console.error("Failed to clear session state on logout:", err);
-  }
-
-  try {
     await logoutUser();
     showToast("Logged out successfully.");
   } catch (err) {
     console.error("Logout failed:", err);
     showToast("Logout failed. Please try again.");
-    return;
   }
+}
 
-  clearTimers();
-  clearSessionState();
-  setInactiveUI();
-  showLogin();
-});
-
+// ─── Start, pause, end ──────────────────────────────────────────────────────
+// The only places that change what the timer does. None of them needs the
+// internet. afterChange() then sets the window to match.
 startBtn.addEventListener("click", async () => {
-  if (currentSessionId) return;
+  if (!work || working()) return;
+  void window.tracker.logEvent?.("start", "Start clicked");
   // In note mode an added note is needed; typed but not added: the note box.
   if (noteMode && !isNote(selectedTicket)) {
     picker.focusNote?.();
     return;
   }
   // A ticket (or note) is required, picked today (yesterday's isn't carried over).
-  if (!selectedTicket || selectedTicket.pickedDay !== dayKey(Date.now())) {
-    if (selectedTicket) {
-      selectedTicket = null;
-      void saveSelectedTicket();
-      renderTicketPicker();
-      resetStartButton();
-    }
+  forgetYesterdaysPick();
+  if (!selectedTicket) {
     picker.open();
     return;
   }
   startBtn.disabled = true;
-  startBtn.textContent = "Starting\u2026";
-  void window.tracker.logEvent?.("start", "Start clicked");
+  setStartText("Starting…");
 
   if (window.tracker.platform === "darwin") {
-    void window.tracker.logEvent?.("start", "checking permissions\u2026");
     const perm = await checkMacOSPermissions();
-    void window.tracker.logEvent?.(
-      "start",
-      `permissions result: ${JSON.stringify(perm)}`,
-    );
-    if (!perm || perm.timedOut) {
-      showToast(
-        perm?.timedOut
-          ? "Permission check timed out \u2014 please try again."
-          : "Could not verify permissions \u2014 please try again.",
-      );
-      resetStartButton();
-      return;
-    }
-    if (perm.needsRelaunch || perm.missing.length > 0) {
-      showToast(
-        perm.needsRelaunch
-          ? "Relaunch required before starting \u2014 see the banner above."
-          : `Can't start \u2014 grant: ${perm.missing.join(", ")}.`,
-      );
+    void window.tracker.logEvent?.("start", `permissions result: ${JSON.stringify(perm)}`);
+    const problem = !perm
+      ? "Could not verify permissions — please try again."
+      : perm.timedOut
+        ? "Permission check timed out — please try again."
+        : perm.needsRelaunch
+          ? "Relaunch required before starting — see the banner above."
+          : perm.missing.length
+            ? `Can't start — grant: ${perm.missing.join(", ")}.`
+            : "";
+    if (problem) {
+      showToast(problem);
       resetStartButton();
       return;
     }
   }
-
-  try {
-    void window.tracker.logEvent?.(
-      "start",
-      "permissions OK \u2014 calling createSession (Firestore write)\u2026",
-    );
-    const SESSION_TIMEOUT = Symbol("session-timeout");
-    const sessionId = await withTimeout(
-      createSession(currentUser.uid, sessionMeta()),
-      15000,
-      SESSION_TIMEOUT,
-    );
-    if (sessionId === SESSION_TIMEOUT) {
-      void window.tracker.logEvent?.(
-        "start",
-        "createSession TIMED OUT after 15s (Firestore write wedged)",
-      );
-      throw new Error(
-        "Starting a session timed out \u2014 the server took too long to respond. Check your network connection (firewall/VPN/proxy) and try again.",
-      );
-    }
-    void window.tracker.logEvent?.(
-      "start",
-      `createSession returned id=${sessionId}`,
-    );
-    currentSessionId = sessionId;
-    sessionStartTime = Date.now();
-    sessionStartedAtMs = sessionStartTime;
-    beginSegments(sessionStartTime);
-    elapsedBeforePauseMs = 0;
-    totalIdleMs = 0;
-    isSessionPaused = false;
-
-    await window.tracker.storeSet("sessionId", sessionId);
-    await window.tracker.storeSet("sessionStartTime", sessionStartTime);
-    await window.tracker.storeSet("sessionStartedAtMs", sessionStartedAtMs);
-    await window.tracker.storeSet("sessionUserId", currentUser.uid);
-    await window.tracker.storeSet("sessionElapsedMs", elapsedBeforePauseMs);
-    await window.tracker.storeSet("sessionIdleMs", totalIdleMs);
-    await window.tracker.storeSet("sessionPaused", false);
-
-    startTimer();
-    scheduleNextScreenshot();
-    scheduleMidnightEnd();
-    startIdlePoll();
-    renderTodayTotalTime();
-    setActiveUI();
-    void sendTimerStarted();
-  } catch (err) {
-    console.error("Failed to start session:", err);
-    const friendly = err?.message || "check the console.";
-    showToast(`Could not start session \u2014 ${friendly}`);
-    showDiagnostic(friendly);
-    resetStartButton();
-  }
+  if (!work || working()) return;
+  keepPickToday();
+  work.start(now(), taskFor(selectedTicket));
+  saveWork();
+  afterChange();
 });
 
-stopBtn.addEventListener("click", toggleSessionState);
-endBtn.addEventListener("click", () => {
-  void endCurrentSession();
+stopBtn.addEventListener("click", () => {
+  if (!working()) return;
+  noticeClockChange();
+  if (paused()) work.resume(now(), taskFor(selectedTicket));
+  else {
+    if (isIdle()) work.active(now());
+    work.pause(now());
+  }
+  saveWork();
+  afterChange();
 });
 
-async function toggleSessionState() {
-  if (!currentSessionId) return;
-
-  if (isSessionPaused) {
-    await resumeSession();
-    return;
-  }
-
-  await pauseSession();
+endBtn.addEventListener("click", endWork);
+function endWork() {
+  if (!working()) return;
+  noticeClockChange();
+  work.end(now());
+  saveWork();
+  afterChange();
 }
 
-async function pauseSession(dueToIdle = false, idleMs = null) {
-  if (isIdle) {
-    exitIdleMode();
-  }
-  const elapsedAtPauseMs = getElapsedMs();
-  if (dueToIdle) {
-    const requestedIdleMs = Number.isFinite(Number(idleMs))
-      ? Math.max(getIdleThresholdMs(), Number(idleMs))
-      : getIdleThresholdMs();
-    // Count idle time that triggered the pause (at least the idle threshold)
-    totalIdleMs += requestedIdleMs;
-    // Record when idle was first detected so we can track the full duration
-    idleStartedAtMs = Date.now();
-    elapsedBeforePauseMs = elapsedAtPauseMs;
-    openSegmentAt("i", Date.now() - requestedIdleMs);
+// Is the person here? Their last input was less than a minute ago.
+const HERE_MS = 60 * 1000;
+async function checkPresence() {
+  if (!work?.state.away) return;
+  const idleSeconds = Number(await window.tracker.getIdleTime().catch(() => 0));
+  if (!(idleSeconds * 1000 >= HERE_MS)) comeBack();
+}
+
+// After sleep, a shutdown, a crash or an update: the work goes on, on the same
+// ticket. On a new day the window asks whether it's still that one.
+function comeBack() {
+  if (!work?.state.away || restoring) return;
+  noticeClockChange();
+  const { asks } = work.comeBack(now(), taskFor(selectedTicket));
+  keepPickToday();
+  saveWork();
+  afterChange();
+  if (!asks) showToast("Tracking again.");
+}
+$("still-yes").addEventListener("click", () => {
+  work?.answered();
+  saveWork();
+  afterChange();
+});
+$("still-change").addEventListener("click", () => picker.open());
+
+function startIdle(idleMs) {
+  if (!working() || paused() || work.state.open?.k !== "a") return;
+  work.idle(now(), now() - Math.max(0, idleMs));
+  saveWork();
+  afterChange();
+}
+function endIdle() {
+  if (!isIdle()) return;
+  work.active(now());
+  saveWork();
+  afterChange();
+}
+
+// Sets the window and the timers to what the work log says.
+function afterChange() {
+  const running = working() && !paused() && !work.state.away;
+  if (running) {
+    if (!timerInterval) timerInterval = setInterval(renderTimer, 1000);
+    if (!screenshotTimeout) scheduleNextScreenshot();
   } else {
-    elapsedBeforePauseMs = elapsedAtPauseMs;
-    closeSegment(Date.now());
+    clearInterval(timerInterval);
+    timerInterval = null;
+    clearTimeout(screenshotTimeout);
+    screenshotTimeout = null;
   }
-  syncSegments();
-  // Update user status in DB
-  if (currentSessionId && dueToIdle) {
-    void updateUserStatus(currentSessionId, "idle");
-  }
-  sessionStartTime = null;
-  clearInterval(timerInterval);
-  timerInterval = null;
-  clearTimeout(screenshotTimeout);
-  screenshotTimeout = null;
-  if (!dueToIdle) {
-    stopIdlePoll();
-  }
-  isSessionPaused = true;
-  pausedDueToIdle = dueToIdle;
-  if (dueToIdle) {
-    isIdle = true;
-  }
-  renderTimer();
-  await persistSessionState();
-  setPausedUI();
-}
-
-async function resumeSession() {
-  if (isPastSessionMidnight()) {
-    await endCurrentSession();
-    return;
-  }
-
-  // Calculate the full idle duration from when idle was first detected until now
-  if (idleStartedAtMs !== null && pausedDueToIdle) {
-    // Full wall-clock time the user was away
-    const fullIdleMs = Date.now() - idleStartedAtMs;
-    // Replace the initial threshold with the actual full idle duration
-    totalIdleMs = Math.max(totalIdleMs, Math.round(fullIdleMs));
-    idleStartedAtMs = null;
-  }
-
-  sessionStartTime = Date.now();
-  isSessionPaused = false;
-  pausedDueToIdle = false;
-  isIdle = false;
-  openSegmentAt("a", sessionStartTime);
-  await persistSessionState();
-  startTimer();
-  scheduleNextScreenshot();
-  scheduleMidnightEnd();
-  startIdlePoll();
-  setActiveUI();
-
-  // Update user status to active in DB
-  if (currentSessionId) {
-    void updateUserStatus(currentSessionId, "active");
-  }
-}
-
-async function endCurrentSession(endTimeMs = null) {
-  if (!currentSessionId) return false;
-
-  const candidateEndTime =
-    typeof endTimeMs === "number" || typeof endTimeMs === "string"
-      ? new Date(endTimeMs)
-      : endTimeMs instanceof Date
-        ? new Date(endTimeMs.getTime())
-        : new Date();
-  const endTime = Number.isNaN(candidateEndTime.getTime())
-    ? new Date()
-    : candidateEndTime;
-  const { duration, idleTime } = getSessionTotalsAt(endTime.getTime());
-
-  console.log(
-    `[Session End Details] Duration: ${duration}s, Idle: ${idleTime}s, End Time: ${endTime.toISOString()} (${endTime.toLocaleTimeString()})`,
-  );
-
-  clearTimers();
-  closeSegment(endTime.getTime());
-
-  let firebaseSaved = false;
-  try {
-    await endSession(
-      currentSessionId,
-      duration,
-      idleTime,
-      endTime,
-      getEffectiveSessionStartDate(endTime.getTime()),
-      segmentLog.filter((seg) => seg.s < endTime.getTime()),
-    );
-    firebaseSaved = true;
-    console.log(
-      `[Session End Success] Session ${currentSessionId} successfully saved to Firestore.`,
-    );
-  } catch (err) {
-    console.error(
-      "[Session End Error] Failed to end session in Firestore:",
-      err,
-    );
-    return false;
-  }
-
-  // Only clear if Firebase save succeeded
-  if (firebaseSaved) {
-    await clearStoredSession();
-    clearSessionState();
-    await refreshTodayEndedSeconds();
-    renderTodayTotalTime();
-    setInactiveUI();
-  }
-
-  return firebaseSaved;
-}
-
-async function recoverPendingShutdownSession(pendingEndAtMs) {
-  if (!currentSessionId || !Number.isFinite(pendingEndAtMs)) {
-    return false;
-  }
-
-  const effectiveEndAtMs = sessionStartedAtMs
-    ? Math.min(getRolloverEndMs(sessionStartedAtMs), pendingEndAtMs)
-    : pendingEndAtMs;
-  const { duration, idleTime } = getSessionTotalsAt(effectiveEndAtMs);
-  const endTime = new Date(effectiveEndAtMs);
-  closeSegment(effectiveEndAtMs);
-  const savedSegments = segmentLog
-    .filter((seg) => seg.s < effectiveEndAtMs)
-    .map((seg) => ({ ...seg, e: Math.min(seg.e, effectiveEndAtMs) }));
-
-  try {
-    await endSession(
-      currentSessionId,
-      duration,
-      idleTime,
-      endTime,
-      getEffectiveSessionStartDateAt(effectiveEndAtMs),
-      savedSegments,
-    );
-  } catch (err) {
-    console.error("Failed to recover session after shutdown:", err);
-    return false;
-  }
-
-  await clearStoredSession();
-  clearSessionState();
-  await refreshTodayEndedSeconds();
-  renderTodayTotalTime();
-  // No setInactiveUI() here: during boot recovery it would re-enable Start
-  // before the auto-started session exists. Callers set the UI.
-  showToast("Previous session was closed at the last shutdown time.");
-  return true;
-}
-
-async function restoreSession() {
-  // Recovery below can close yesterday's session and auto-start a new one.
-  // A Start click in the meantime would create a second session that this
-  // code then forgets, leaving it "active" forever. Every exit path below
-  // sets the UI again (or resetStuckButtons does on error).
-  startBtn.disabled = true;
-  startBtn.textContent = "Restoring…";
-
-  const sessionId = await window.tracker.storeGet("sessionId");
-  const startTime = await window.tracker.storeGet("sessionStartTime");
-  const startedAtMs = await window.tracker.storeGet("sessionStartedAtMs");
-  const userId = await window.tracker.storeGet("sessionUserId");
-  const pendingSessionEndAtMs = Number(
-    await window.tracker.storeGet("pendingSessionEndAtMs"),
-  );
-  const lastPersistedAtMs = Number(
-    await window.tracker.storeGet("sessionPersistedAtMs"),
-  );
-  const elapsedMs = Number(
-    (await window.tracker.storeGet("sessionElapsedMs")) ?? 0,
-  );
-  const idleMs = Number((await window.tracker.storeGet("sessionIdleMs")) ?? 0);
-  const paused = Boolean(await window.tracker.storeGet("sessionPaused"));
-
-  if (sessionId && userId === currentUser.uid) {
-    const restoredStartTime = Number(startTime);
-    currentSessionId = sessionId;
-    elapsedBeforePauseMs = elapsedMs;
-    totalIdleMs = Math.max(0, idleMs);
-    isSessionPaused = paused;
-    sessionStartTime = paused ? null : restoredStartTime;
-    sessionStartedAtMs = Number.isFinite(Number(startedAtMs))
-      ? Number(startedAtMs)
-      : restoredStartTime;
-    const storedSegments = await window.tracker.storeGet("sessionSegments");
-    segmentLog = Array.isArray(storedSegments?.log) ? storedSegments.log : [];
-    openSegment = storedSegments?.open ?? null;
-    sessionTaskId = openSegment?.t || segmentLog[segmentLog.length - 1]?.t || null;
-
-    // The session being replaced; recovery clears it. Only a session from an
-    // earlier day means today's work hasn't started yet (see below).
-    const replacedStartedAtMs = sessionStartedAtMs;
-
-    if (pendingSessionEndAtMs) {
-      const endpointMs = Number.isFinite(lastPersistedAtMs)
-        ? Math.min(pendingSessionEndAtMs, lastPersistedAtMs)
-        : pendingSessionEndAtMs;
-      const recovered = await recoverPendingShutdownSession(endpointMs);
-      if (recovered) {
-        await startNewSessionAfterRecovery(replacedStartedAtMs);
-        return;
-      }
-
-      showToast(
-        "Previous session pending recovery — will retry on next start.",
-      );
-      setInactiveUI();
-      return;
-    }
-
-    if (
-      Number.isFinite(lastPersistedAtMs) &&
-      lastPersistedAtMs > sessionStartedAtMs
-    ) {
-      const recovered = await recoverPendingShutdownSession(lastPersistedAtMs);
-      if (recovered) {
-        // Auto-start new session after shutdown recovery
-        await startNewSessionAfterRecovery(replacedStartedAtMs);
-        return;
-      }
-
-      showToast(
-        "Previous session pending recovery — will retry on next start.",
-      );
-      setInactiveUI();
-      return;
-    }
-
-    if (
-      Number.isFinite(sessionStartedAtMs) &&
-      hasCrossedMidnight(sessionStartedAtMs)
-    ) {
-      await window.tracker.storeSet("pendingSessionEndAtMs", null);
-      await rolloverSessionAfterMidnight();
-      return;
-    }
-
-    if (isSessionPaused) {
-      renderTimer();
-      setPausedUI();
-      scheduleMidnightEnd();
-      return;
-    }
-
-    startTimer();
-    scheduleNextScreenshot();
-    scheduleMidnightEnd();
-    startIdlePoll();
-    setActiveUI();
-    return;
-  }
-
-  await window.tracker.storeSet("pendingSessionEndAtMs", null);
-  setInactiveUI();
-}
-
-async function startNewSessionAfterRecovery(replacedStartedAtMs = null) {
-  try {
-    const RECOVERY_TIMEOUT = Symbol("session-timeout");
-    const sessionId = await withTimeout(
-      createSession(currentUser.uid, sessionMeta()),
-      15000,
-      RECOVERY_TIMEOUT,
-    );
-    if (sessionId === RECOVERY_TIMEOUT) {
-      throw new Error("Starting the recovered session timed out.");
-    }
-    currentSessionId = sessionId;
-    sessionStartTime = Date.now();
-    sessionStartedAtMs = sessionStartTime;
-    beginSegments(sessionStartTime);
-    elapsedBeforePauseMs = 0;
-    totalIdleMs = 0;
-    isSessionPaused = false;
-
-    await window.tracker.storeSet("sessionId", sessionId);
-    await window.tracker.storeSet("sessionStartTime", sessionStartTime);
-    await window.tracker.storeSet("sessionStartedAtMs", sessionStartedAtMs);
-    await window.tracker.storeSet("sessionUserId", currentUser.uid);
-    await window.tracker.storeSet("sessionElapsedMs", elapsedBeforePauseMs);
-    await window.tracker.storeSet("sessionIdleMs", totalIdleMs);
-    await window.tracker.storeSet("sessionPaused", false);
-
-    startTimer();
-    scheduleNextScreenshot();
-    scheduleMidnightEnd();
-    startIdlePoll();
-    await refreshTodayEndedSeconds();
-    renderTodayTotalTime();
-    setActiveUI();
-    showToast("New session started automatically.");
-    // Nobody pressed Start, but work started: post "started work" when the
-    // session it replaced is from an earlier day (the PC went off with the
-    // timer running; 3 Dec: Muzammil, Shariq and Zoya got no message). A
-    // session from today (a restart, or the 00:00 split of a late night)
-    // means work already started today, so nothing is posted.
-    const replacedEarlierDay =
-      Number.isFinite(replacedStartedAtMs) &&
-      getPkDateString(new Date(replacedStartedAtMs)) < getPkDateString();
-    if (replacedEarlierDay) void sendTimerStarted({ onlyFirst: true });
-  } catch (err) {
-    console.error("Failed to auto-start session after recovery:", err);
-    showToast("Session recovered. Please start a new session.");
-    setInactiveUI();
-  }
-}
-
-async function rolloverSessionAfterMidnight() {
-  const rolloverEndTime = new Date(getRolloverEndMs(sessionStartedAtMs));
-  const { duration: rolloverDuration, idleTime: rolloverIdleTime } =
-    getSessionTotalsAt(rolloverEndTime.getTime());
-
-  const rolloverEndMs = rolloverEndTime.getTime();
-  closeSegment(rolloverEndMs);
-  const rolloverSegments = segmentLog
-    .filter((seg) => seg.s < rolloverEndMs)
-    .map((seg) => ({ ...seg, e: Math.min(seg.e, rolloverEndMs) }));
-
-  try {
-    await endSession(
-      currentSessionId,
-      rolloverDuration,
-      rolloverIdleTime,
-      rolloverEndTime,
-      new Date(sessionStartedAtMs),
-      rolloverSegments,
-    );
-  } catch (err) {
-    console.error("Failed to close previous session at rollover:", err);
-  }
-
-  await clearStoredSession();
-  clearSessionState();
-
-  const freshSessionId = await createSession(currentUser.uid, sessionMeta());
-  currentSessionId = freshSessionId;
-  sessionStartTime = Date.now();
-  sessionStartedAtMs = sessionStartTime;
-  beginSegments(sessionStartTime);
-  elapsedBeforePauseMs = 0;
-  totalIdleMs = 0;
-  isSessionPaused = false;
-
-  await window.tracker.storeSet("sessionId", freshSessionId);
-  await window.tracker.storeSet("sessionStartTime", sessionStartTime);
-  await window.tracker.storeSet("sessionStartedAtMs", sessionStartedAtMs);
-  await window.tracker.storeSet("sessionUserId", currentUser.uid);
-  await window.tracker.storeSet("sessionElapsedMs", elapsedBeforePauseMs);
-  await window.tracker.storeSet("sessionIdleMs", totalIdleMs);
-  await window.tracker.storeSet("sessionPaused", false);
-
-  startTimer();
-  scheduleNextScreenshot();
-  scheduleMidnightEnd();
-  startIdlePoll();
-  await refreshTodayEndedSeconds();
-  renderTodayTotalTime();
-  setActiveUI();
-  showToast("Previous session ended at 11:59 PM. New session started.");
-}
-
-function startTimer() {
-  if (timerInterval) clearInterval(timerInterval);
-  renderTimer();
-  timerInterval = setInterval(renderTimer, 1000);
-  // Persist session state periodically so sudden shutdowns can be recovered
-  if (sessionPersistInterval) clearInterval(sessionPersistInterval);
-  sessionPersistInterval = setInterval(() => {
-    // best-effort, do not block UI
-    void persistSessionState();
-  }, 15 * 1000);
+  if (working() && !paused()) startIdlePoll();
+  else stopIdlePoll();
+  if (working()) {
+    renderTicketPicker();
+    stopBtn.disabled = false;
+    endBtn.disabled = false;
+    renderTimer();
+    renderSession();
+  } else setInactiveUI();
 }
 
 function renderTimer() {
-  const secs = Math.max(0, Math.floor(getElapsedMs() / 1000));
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
-  const s = secs % 60;
-  timerDisplay.textContent = `${pad(h)}h ${pad(m)}m ${pad(s)}s`;
+  timerDisplay.textContent = clock(work.elapsed(now()) / 1000);
   renderTodayTotalTime();
-  void persistSessionState();
-}
-
-function getLocalDayRange() {
-  const now = new Date();
-  const dayStart = new Date(now);
-  dayStart.setHours(0, 0, 0, 0);
-
-  const dayEnd = new Date(dayStart);
-  dayEnd.setDate(dayEnd.getDate() + 1);
-
-  return { dayStart, dayEnd };
-}
-
-function isRecentSignIn(user, windowMs = 2 * 60 * 1000) {
-  const lastSignInRaw = user?.metadata?.lastSignInTime;
-  if (!lastSignInRaw) return false;
-
-  const lastSignInMs = new Date(lastSignInRaw).getTime();
-  if (!Number.isFinite(lastSignInMs)) return false;
-
-  return Date.now() - lastSignInMs <= windowMs;
-}
-
-async function ensureAuthTimeMs() {
-  const storedValue = Number(await window.tracker.storeGet("authTimeMs"));
-  if (Number.isFinite(storedValue)) {
-    return storedValue;
-  }
-
-  const authTimeMs = Date.now();
-  await window.tracker.storeSet("authTimeMs", authTimeMs);
-  return authTimeMs;
-}
-
-function clearNewSessionTimer() {
-  clearTimeout(newSessionTimeout);
-  newSessionTimeout = null;
-}
-
-async function refreshTodayEndedSeconds() {
-  if (!currentUser) {
-    todayEndedSeconds = 0;
-    todayIdleSeconds = 0;
-    return;
-  }
-
-  const { dayStart, dayEnd } = getLocalDayRange();
-  try {
-    const summary = await getTodaySessionsSummary(
-      currentUser.uid,
-      dayStart,
-      dayEnd,
-    );
-    todayEndedSeconds = summary.totalEndedSeconds;
-    todayIdleSeconds = summary.totalIdleSeconds;
-    todaySessions = summary.sessions.map((session) => ({
-      id: session.id,
-      start: session.startTime?.getTime() || 0,
-      end: session.endTime?.getTime() || Date.now(),
-      activeMs: (session.endedSecondsForToday || 0) * 1000,
-      idleMs: (session.idleSecondsForToday || 0) * 1000,
-      segments: session.segments,
-      ended: session.status === "ended",
-    }));
-
-    console.log("Today's sessions summary", {
-      date: dayStart.toLocaleDateString(),
-      userId: summary.userId,
-      count: summary.sessions.length,
-      totalEndedSeconds: summary.totalEndedSeconds,
-      totalIdleSeconds: summary.totalIdleSeconds,
-    });
-  } catch (err) {
-    console.error("Failed to load today's total time:", err);
-  }
 }
 
 // Today's manual entries as merged windows (overlaps count once), in ms.
@@ -1627,204 +1409,44 @@ function manualWindows() {
   );
 }
 
-// Tracked active/idle time that today's manual entries replace (INC-192).
-function getManualOverrideCuts() {
-  if (!manualEntries.length) return { activeCut: 0, idleCut: 0 };
-  const now = Date.now();
-  // Only ended sessions are in Today's figures (plus the current one, below),
-  // so only they can have minutes replaced.
-  const sessions = todaySessions.filter((x) => x.ended && x.id !== currentSessionId);
-  if (currentSessionId) {
-    sessions.push({ start: sessionStartedAtMs || now, end: now, segments: currentSegments(now) });
-  }
-  return applyManualOverride(sessions, manualWindows());
-}
-
+// Today: what the portal has, plus what this computer did since. Manual time
+// replaces the tracked time it covers.
 function renderTodayTotalTime() {
-  if (!todayTotalTime) return;
-  // Show work time only (excluding idle time)
-  const trackedIdleMs = getTrackedIdleMs();
-  const { activeCut, idleCut } = getManualOverrideCuts();
-  const currentSessionWorkMs = Math.max(0, getElapsedMs() - trackedIdleMs);
-  const currentSessionSeconds = Math.floor(currentSessionWorkMs / 1000);
-  ensureRemovedTimeWatch();
-  const totalSeconds = Math.max(
-    0,
-    todayEndedSeconds +
-      currentSessionSeconds -
-      Math.floor(activeCut / 1000) -
-      Math.floor(removedTodayMs / 1000),
-  );
-  const h = Math.floor(totalSeconds / 3600);
-  const m = Math.floor((totalSeconds % 3600) / 60);
-  const s = totalSeconds % 60;
-  todayTotalTime.textContent = `${pad(h)}h ${pad(m)}m ${pad(s)}s`;
-
-  // Show idle time: completed idle (from Firebase) + current session idle
-  if (todayIdleTime) {
-    const currentIdleSeconds = Math.floor(trackedIdleMs / 1000);
-    const totalIdleSecs = Math.max(
-      0,
-      todayIdleSeconds + currentIdleSeconds - Math.floor(idleCut / 1000),
-    );
-    const ih = Math.floor(totalIdleSecs / 3600);
-    const im = Math.floor((totalIdleSecs % 3600) / 60);
-    const is = totalIdleSecs % 60;
-    todayIdleTime.textContent = `${pad(ih)}h ${pad(im)}m ${pad(is)}s`;
-  }
-}
-
-function getCurrentIdleMs(referenceMs = Date.now()) {
-  if (!isIdle || !Number.isFinite(idleStartedAtMs)) return 0;
-  return Math.max(0, referenceMs - idleStartedAtMs);
-}
-
-function getTrackedIdleMs(referenceMs = Date.now()) {
-  return Math.max(0, totalIdleMs + getCurrentIdleMs(referenceMs));
-}
-
-function enterIdleMode(observedIdleMs = 0) {
-  if (!currentSessionId || isSessionPaused || isIdle) return;
-  const observed = Number(observedIdleMs);
-  const now = Date.now();
-
-  isIdle = true;
-  // The OS reports time since the last input, which can reach back past this
-  // session's start (e.g. to last night after a morning boot). Never count
-  // idle from before the session (or the last resume) began.
-  idleStartedAtMs = Math.max(
-    now - (Number.isFinite(observed) ? Math.max(0, observed) : 0),
-    sessionStartTime ?? now,
-  );
-  openSegmentAt("i", idleStartedAtMs);
-  statusText.textContent = "Session active (idle detected)";
-  statusText.className = "status-text active";
-  renderTodayTotalTime();
-  void persistSessionState();
-
-  if (currentSessionId) {
-    void updateUserStatus(currentSessionId, "idle");
-  }
-}
-
-function exitIdleMode() {
-  if (!isIdle) return;
-
-  totalIdleMs = getTrackedIdleMs();
-  isIdle = false;
-  idleStartedAtMs = null;
-  if (isSessionPaused) closeSegment(Date.now());
-  else openSegmentAt("a", Date.now());
-  syncSegments();
-
-  if (!isSessionPaused) {
-    statusText.textContent = "Session active";
-    statusText.className = "status-text active";
-  }
-
-  renderTodayTotalTime();
-  void persistSessionState();
-
-  if (currentSessionId && !isSessionPaused) {
-    void updateUserStatus(currentSessionId, "active");
-  }
-}
-
-function getElapsedMs() {
-  if (!currentSessionId) return 0;
-  if (!sessionStartTime) return elapsedBeforePauseMs;
-  return elapsedBeforePauseMs + (Date.now() - sessionStartTime);
-}
-
-function getWorkTimeMs() {
-  if (!currentSessionId) return 0;
-  const totalElapsed = getElapsedMs();
-  return Math.max(0, totalElapsed - getTrackedIdleMs());
-}
-
-function getElapsedMsAt(referenceMs) {
-  if (!currentSessionId) return 0;
-  if (!sessionStartTime) return elapsedBeforePauseMs;
-  return elapsedBeforePauseMs + Math.max(0, referenceMs - sessionStartTime);
-}
-
-// The one place a session's saved totals are computed, for every end path
-// (End button, quit, next-boot recovery, midnight). Work = elapsed - idle, and
-// idle can never exceed elapsed.
-// ponytail: idle recorded after endMs (e.g. a recovery capped at 23:59:59 that
-// last saved next morning) can't be separated out, only capped. Keep per-day
-// idle in the store if exact splits ever matter.
-function getSessionTotalsAt(endMs) {
-  const elapsedMs = getElapsedMsAt(endMs);
-  const idleMs = Math.min(getTrackedIdleMs(endMs), elapsedMs);
-  return {
-    duration: Math.floor((elapsedMs - idleMs) / 1000),
-    idleTime: Math.floor(idleMs / 1000),
-  };
-}
-
-function getEffectiveSessionStartDate(referenceMs = Date.now()) {
-  if (Number.isFinite(sessionStartedAtMs)) {
-    return new Date(sessionStartedAtMs);
-  }
-
-  return new Date(referenceMs - getElapsedMs());
-}
-
-function getEffectiveSessionStartDateAt(referenceMs) {
-  if (Number.isFinite(sessionStartedAtMs)) {
-    return new Date(sessionStartedAtMs);
-  }
-  return new Date(referenceMs - getElapsedMsAt(referenceMs));
-}
-
-function pad(n) {
-  return String(n).padStart(2, "0");
+  if (!todayTotalTime || !work) return;
+  const at = now();
+  const today = getPkDateString(new Date(at));
+  const known = portalDay?.date === today ? portalDay.active : 0;
+  const since = work.activeBetween(Math.max(portalDay?.covered || 0, dayStart(at)), at, at, manualWindows());
+  const minutes = (known + since) / 60000;
+  // While it runs, whole minutes; after that, rounded like Weekly Hours.
+  todayActiveMin = working() ? Math.floor(minutes) : Math.round(minutes);
+  // Footer: "2h 10m tracked · 12m manual"; the rings add the two.
+  todayTotalTime.textContent = hm(todayActiveMin);
+  if (manualTimeValue) manualTimeValue.textContent = hm(todayManualMin());
+  renderTargets();
 }
 
 const SCREENSHOT_BLOCK_MIN_OFFSET_MS = 1 * 60 * 1000;
 
 function startIdlePoll() {
-  stopIdlePoll();
+  if (idlePollInterval) return;
   idlePollInterval = setInterval(async () => {
-    if (!currentSessionId) return;
-
+    if (!working() || paused() || restoring) return;
+    if (work.state.away) {
+      await checkPresence();
+      return;
+    }
     try {
-      // Get actual idle time from system
       const idleSeconds = Number(await window.tracker.getIdleTime());
       const idleMs = Number.isFinite(idleSeconds) ? idleSeconds * 1000 : 0;
-
-      // Debug logging
-      console.log("Idle check:", {
-        idleSeconds,
-        idleMs,
-        threshold: getIdleThresholdMs(),
-        isIdle,
-        isSessionPaused,
-        willPause:
-          idleMs >= getIdleThresholdMs() && !isIdle && !isSessionPaused,
-      });
-
-      // Check if user is idle (past the admin-set idle threshold)
-      if (idleMs >= getIdleThresholdMs() && !isIdle && !isSessionPaused) {
-        console.log("User is idle, tracking idle time without pausing session");
-        enterIdleMode(idleMs);
-        showToast("Session idle detected — time excluded from duration.");
-      } else if (
-        isIdle &&
+      if (!working() || paused() || work.state.away) return;
+      if (idleMs >= getIdleThresholdMs() && !isIdle()) {
+        startIdle(idleMs); // counted for the portal; not shown here (admins only)
+      } else if (isIdle() && now() - idleMs > work.state.open.s + IDLE_INPUT_TOLERANCE_MS) {
         // Back only once there has been input since idle began. A plain
         // "under 15 min" check would end a screen-lock idle 10s after it starts.
-        Date.now() - idleMs > idleStartedAtMs + IDLE_INPUT_TOLERANCE_MS &&
-        !idleResumeInProgress
-      ) {
-        console.log("User is active, ending idle state");
-        idleResumeInProgress = true;
-        try {
-          exitIdleMode();
-          showToast("Session active again.");
-        } finally {
-          idleResumeInProgress = false;
-        }
+        endIdle();
+        showToast("Session active again.");
       }
     } catch (err) {
       console.error("Idle poll error:", err);
@@ -1837,16 +1459,14 @@ function stopIdlePoll() {
   idlePollInterval = null;
 }
 
-// The block the next screenshot belongs to, saved with it (INC-222).
+// One screenshot at a random moment of every block (10 minutes unless an
+// admin changed it) of the timer's time, so breaks don't count.
 let nextScreenshotBlock = null;
-
 function scheduleNextScreenshot() {
   if (screenshotTimeout) clearTimeout(screenshotTimeout);
-  if (isSessionPaused) {
-    screenshotTimeout = null;
-    return;
-  }
-  const nowElapsed = getElapsedMs();
+  screenshotTimeout = null;
+  if (!working() || paused() || work.state.away) return;
+  const nowElapsed = work.elapsed(now());
   const blockMs = getScreenshotBlockMs();
 
   const currentBlock = Math.floor(nowElapsed / blockMs);
@@ -1867,199 +1487,7 @@ function scheduleNextScreenshot() {
     blockStartElapsedMs: targetBlockStart,
     blockEndElapsedMs: targetBlockStart + blockMs,
   };
-  screenshotTimeout = setTimeout(captureAndUpload, delay);
-}
-
-function getNextRolloverMs(referenceMs = Date.now()) {
-  const nextRollover = new Date(referenceMs);
-  nextRollover.setHours(23, 59, 59, 999);
-  if (nextRollover.getTime() <= referenceMs) {
-    nextRollover.setDate(nextRollover.getDate() + 1);
-  }
-  return nextRollover.getTime();
-}
-
-function getNextMidnightMs(referenceMs = Date.now()) {
-  const nextMidnight = new Date(referenceMs);
-  nextMidnight.setHours(0, 0, 0, 0);
-  if (nextMidnight.getTime() < referenceMs) {
-    nextMidnight.setDate(nextMidnight.getDate() + 1);
-  }
-  return nextMidnight.getTime();
-}
-
-function getRolloverEndMs(startMs) {
-  const rolloverEnd = new Date(startMs);
-  rolloverEnd.setHours(23, 59, 59, 999);
-  if (rolloverEnd.getTime() < startMs) {
-    rolloverEnd.setDate(rolloverEnd.getDate() + 1);
-  }
-  return rolloverEnd.getTime();
-}
-
-function hasCrossedMidnight(startMs, referenceMs = Date.now()) {
-  const startDate = new Date(startMs);
-  const referenceDate = new Date(referenceMs);
-  return (
-    startDate.getFullYear() !== referenceDate.getFullYear() ||
-    startDate.getMonth() !== referenceDate.getMonth() ||
-    startDate.getDate() !== referenceDate.getDate()
-  );
-}
-
-function isPastSessionMidnight(referenceMs = Date.now()) {
-  if (!sessionStartedAtMs) return false;
-  return hasCrossedMidnight(sessionStartedAtMs, referenceMs);
-}
-
-function clearMidnightTimer() {
-  clearTimeout(midnightTimeout);
-  midnightTimeout = null;
-}
-
-function scheduleNewSessionAtRollover(targetTimeMs = null) {
-  clearNewSessionTimer();
-  if (!currentUser) return;
-
-  const now = Date.now();
-  // Use passed target time or calculate from current time
-  const midnightTime = targetTimeMs || getNextMidnightMs(now);
-  const delay = Math.max(0, midnightTime - now);
-
-  console.log(
-    `[New Session Scheduled] Starting at: ${new Date(midnightTime).toISOString()}, delay: ${delay}ms`,
-  );
-
-  newSessionTimeout = setTimeout(async () => {
-    clearNewSessionTimer();
-
-    // IMPORTANT: Force clear old session ID to ensure new session can start
-    if (currentSessionId) {
-      console.log(
-        `[New Session] WARNING: Clearing leftover sessionId: ${currentSessionId}`,
-      );
-      currentSessionId = null;
-    }
-
-    if (!currentUser) {
-      console.log("[New Session] Skipped - user logged out.");
-      return;
-    }
-
-    try {
-      console.log(
-        `[New Session] Creating new session at: ${new Date().toISOString()} (${new Date().toLocaleTimeString()})`,
-      );
-      const ROLLOVER_TIMEOUT = Symbol("session-timeout");
-      const sessionId = await withTimeout(
-        createSession(currentUser.uid, sessionMeta()),
-        15000,
-        ROLLOVER_TIMEOUT,
-      );
-      if (sessionId === ROLLOVER_TIMEOUT) {
-        throw new Error("Starting the rollover session timed out.");
-      }
-      currentSessionId = sessionId;
-      sessionStartTime = Date.now();
-      sessionStartedAtMs = sessionStartTime;
-      beginSegments(sessionStartTime);
-      elapsedBeforePauseMs = 0;
-      totalIdleMs = 0;
-      isSessionPaused = false;
-
-      await window.tracker.storeSet("sessionId", sessionId);
-      await window.tracker.storeSet("sessionStartTime", sessionStartTime);
-      await window.tracker.storeSet("sessionStartedAtMs", sessionStartedAtMs);
-      await window.tracker.storeSet("sessionUserId", currentUser.uid);
-      await window.tracker.storeSet("sessionElapsedMs", elapsedBeforePauseMs);
-      await window.tracker.storeSet("sessionIdleMs", totalIdleMs);
-      await window.tracker.storeSet("sessionPaused", false);
-
-      startTimer();
-      scheduleNextScreenshot();
-      scheduleMidnightEnd();
-      startIdlePoll();
-      await refreshTodayEndedSeconds();
-      renderTodayTotalTime();
-      setActiveUI();
-      console.log(`[New Session] Successfully created session: ${sessionId}`);
-      showToast("New session started at 12:00 AM.");
-    } catch (err) {
-      console.error(
-        "[New Session Error] Failed to start new session at rollover:",
-        err,
-      );
-      showToast("Could not start new session at 12:00 AM.");
-      // Retry in 5 seconds if failed
-      newSessionTimeout = setTimeout(
-        () => scheduleNewSessionAtRollover(),
-        5000,
-      );
-    }
-  }, delay);
-}
-
-function scheduleMidnightEnd() {
-  clearMidnightTimer();
-  if (!currentSessionId) return;
-
-  const now = Date.now();
-  const rolloverTime = getNextRolloverMs(now);
-  const delay = Math.max(0, rolloverTime - now);
-
-  const newSessionTime = new Date(rolloverTime);
-  newSessionTime.setHours(0, 0, 0, 0);
-  newSessionTime.setDate(newSessionTime.getDate() + 1);
-  const newSessionTimeMs = newSessionTime.getTime();
-
-  midnightTimeout = setTimeout(async () => {
-    if (!currentSessionId) return;
-
-    const wasPausedAtRollover = isSessionPaused;
-
-    const isUserActive = !isIdle && !isSessionPaused;
-    const hasSessionToEnd = Boolean(currentSessionId);
-
-    console.log(
-      `[Midnight Check] User Active: ${isUserActive}, Session Paused: ${isSessionPaused}`,
-    );
-
-    const endTime = new Date(rolloverTime);
-    console.log(
-      `[Session End] Ending session at: ${endTime.toISOString()} (${endTime.toLocaleTimeString()})`,
-    );
-
-    if (hasSessionToEnd) {
-      try {
-        const success = await endCurrentSession(rolloverTime);
-        if (success) {
-          showToast("Session ended at 11:59:59 PM.");
-          console.log(
-            "[Session End] Session successfully ended at rollover time.",
-          );
-        } else {
-          console.error("[Session End] Failed to end session at rollover.");
-          showToast("Warning: Could not end session at 11:59 PM.");
-        }
-      } catch (err) {
-        console.error("[Session End] Error ending session:", err);
-        showToast("Error ending session at 11:59 PM.");
-      }
-    }
-
-    if (wasPausedAtRollover) {
-      console.log(
-        "[Session End] Session was paused at rollover; skipping 12:00 AM auto-start.",
-      );
-      showToast("Paused session ended at 11:59 PM. No new session started.");
-      return;
-    }
-
-    console.log(
-      `[Session End] Now scheduling new session to start at 12:00 AM...`,
-    );
-    scheduleNewSessionAtRollover(newSessionTimeMs);
-  }, delay);
+  screenshotTimeout = setTimeout(captureAndSave, delay);
 }
 
 function loadImage(url) {
@@ -2071,17 +1499,16 @@ function loadImage(url) {
   });
 }
 
-// Each screenshot is stored in three sizes. Heights are per monitor, so a
+// Each screenshot is stored in two sizes: for lists, and as it was. Heights are per monitor, so a
 // multi-monitor capture keeps every screen readable. `height: null` = the
 // monitor's real size.
 const SCREENSHOT_VERSIONS = [
   { name: "thumb", height: 169, quality: 0.5 },
-  { name: "std", height: 720, quality: 0.6 },
   { name: "full", height: null, quality: 0.8 },
 ];
 
 // Stitches all screens side by side, each at its real size, and encodes every
-// version as WebP. Returns { thumb, std, full } blobs.
+// version as WebP. Returns { thumb, full } blobs.
 async function buildScreenshotVersions(screens) {
   if (!Array.isArray(screens) || screens.length === 0) {
     throw new Error("No screenshot data received");
@@ -2161,8 +1588,13 @@ function normalizeCapturedScreens(captureResult) {
     .filter(Boolean);
 }
 
-async function captureAndUpload() {
-  if (!currentSessionId || !currentUser || isSessionPaused) return;
+// Online or not, the picture is saved on this computer first and then sent.
+async function captureAndSave() {
+  screenshotTimeout = null;
+  if (!currentUser || !working() || paused() || work.state.away) return;
+  const { uid } = currentUser;
+  const takenAt = now();
+  const { open } = work.state;
   const block = nextScreenshotBlock;
 
   try {
@@ -2176,10 +1608,7 @@ async function captureAndUpload() {
       );
     }
     const capturedScreens = normalizeCapturedScreens(captureResult);
-    const image = await uploadScreenshot(
-      await buildScreenshotVersions(capturedScreens),
-    );
-    const now = new Date();
+    const versions = await buildScreenshotVersions(capturedScreens);
 
     const displayIds = capturedScreens
       .map((screen) => screen.displayId)
@@ -2212,22 +1641,33 @@ async function captureAndUpload() {
 
     console.log("Screen activities:", screenSummaries);
 
-    await saveScreenshot(
-      currentSessionId,
-      currentUser.uid,
-      image,
-      now.toISOString(),
-      {
-        ...activeContext,
-        summary: combinedSummary || activeContext.summary || "Unknown activity",
-        screenCount: capturedScreens.length,
-        screenSummaries,
+    const summary = combinedSummary || activeContext.summary || "Unknown activity";
+    const event = {
+      id: crypto.randomUUID(),
+      type: "screenshot.added",
+      at: takenAt,
+      device: deviceId,
+      ...(appVersion ? { app: appVersion } : {}),
+      shot: {
+        id: crypto.randomUUID(),
+        at: takenAt,
+        app: String(activeContext.appName || "").slice(0, 120),
+        title: String(activeContext.windowTitle || "").slice(0, 300),
+        summary: summary.slice(0, 500),
+        ...(open?.t ? { t: open.t } : {}),
+        ...(open?.k === "i" ? { idle: true } : {}),
+        // The time it stands for: removed if an admin deletes it.
+        win: work ? work.clockTimes(block.blockStartElapsedMs, block.blockEndElapsedMs, takenAt) : [],
       },
-      block,
-      { t: openSegment?.t || currentTaskId(), deviceId },
+    };
+    const files = await Promise.all(
+      Object.entries(versions).map(async ([version, blob]) => ({ version, bytes: new Uint8Array(await blob.arrayBuffer()) })),
     );
+    const status = await window.tracker.pictureAdd(uid, { event, ...(clockChecked ? {} : { fix: ["at", "shot"] }) }, files);
+    if (currentUser?.uid === uid) setUnsent(status);
+    sendSoon();
 
-    const timeStr = now.toLocaleTimeString("en-US", {
+    const timeStr = new Date().toLocaleTimeString("en-US", {
       hour: "2-digit",
       minute: "2-digit",
       hour12: true,
@@ -2241,7 +1681,7 @@ async function captureAndUpload() {
       `Screenshot captured at ${timeStr}${activityText}`,
     );
   } catch (err) {
-    console.error("Screenshot capture/upload failed:", err);
+    console.error("Screenshot failed:", err);
     const friendly = friendlyScreenshotError(err);
     showToast(`Screenshot failed: ${friendly}`);
     showDiagnostic(friendly);
@@ -2263,10 +1703,44 @@ async function captureAndUpload() {
 function showDashboard(user) {
   loginView.classList.remove("active");
   dashView.classList.add("active");
+  const name = user.displayName || (user.email || "").split("@")[0];
   welcomeMsg.textContent = user.email;
+  $("account-name").textContent = name;
+  $("account-btn").textContent = (name || "?").trim().charAt(0).toUpperCase();
+  $("account-btn").setAttribute("aria-label", `Account: ${name}. Settings and sign out`);
+  void window.tracker.getAppVersion?.().then((v) => ($("app-version").textContent = v ? `Version ${v}` : ""));
+  renderHeaderDate();
+  onlineChanged();
+  renderSession();
 }
 
+// "Wednesday 18 Nov"
+function renderHeaderDate() {
+  const d = new Date();
+  const day = d.toLocaleDateString("en-GB", { weekday: "long" });
+  const month = d.toLocaleDateString("en-GB", { month: "short" });
+  $("date-label").textContent = `${day} ${d.getDate()} ${month}`;
+}
+
+// The account button's menu (not in the design): who's signed in, the log,
+// Sign out.
+function setAccountMenu(open) {
+  $("account-menu").hidden = !open;
+  $("account-backdrop").hidden = !open;
+  $("account-btn").setAttribute("aria-expanded", open ? "true" : "false");
+}
+$("account-btn").addEventListener("click", () => setAccountMenu($("account-menu").hidden));
+$("account-backdrop").addEventListener("click", () => setAccountMenu(false));
+$("account-menu").addEventListener("click", (e) => {
+  if (e.target.closest("button")) setAccountMenu(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("account-menu").hidden) setAccountMenu(false);
+});
+$("new-session-btn").addEventListener("click", () => startBtn.click());
+
 function showLogin() {
+  setAccountMenu(false);
   dashView.classList.remove("active");
   loginView.classList.add("active");
   passInput.value = "";
@@ -2289,57 +1763,213 @@ async function prefillRememberedEmail() {
   }
 }
 
-function setActiveUI() {
-  renderTicketPicker();
-  void syncSessionTask();
-  // Started, resumed or restored: tell the portal straight away.
-  sendHeartbeat();
-  statusText.textContent = "Session active";
-  statusText.className = "status-text active";
-  startBtn.style.display = "none";
-  stopBtn.style.display = "";
-  endBtn.style.display = "";
-  stopBtn.disabled = false;
-  stopBtn.classList.remove("btn-success");
-  stopBtn.classList.add("btn-danger");
-  stopBtn.innerHTML = "&#10074;&#10074; Pause Session";
-  endBtn.disabled = false;
-}
+// ─── Session card (design: Tracking, On a break, Not started; Day wrapped
+// after End) ─────────────────────────────────────────────────────────────
+const PLAY = "M6 4l10 6-10 6z";
+const PAUSE = "M6 4h3v12H6zM11 4h3v12h-3z";
+let todayActiveMin = 0;
 
-function setPausedUI() {
-  renderTicketPicker();
-  statusText.textContent = "Session paused";
-  statusText.className = "status-text";
-  startBtn.style.display = "none";
-  stopBtn.style.display = "";
-  endBtn.style.display = "";
-  stopBtn.disabled = false;
-  stopBtn.classList.remove("btn-danger");
-  stopBtn.classList.add("btn-success");
-  stopBtn.innerHTML = "&#9654; Resume Session";
-  endBtn.disabled = false;
+// "running" | "paused" | "notStarted" | "ended" (the targets' moods).
+function sessionState() {
+  if (working()) return paused() ? "paused" : "running";
+  const endedAt = work?.state.endedAt;
+  return endedAt && dayStart(endedAt) === dayStart(now()) ? "ended" : "notStarted";
+}
+const minOfDay = (ms) => {
+  const d = new Date(ms);
+  return d.getHours() * 60 + d.getMinutes();
+};
+
+function renderSession() {
+  const state = sessionState();
+  const ended = state === "ended";
+  $("session-card").hidden = ended;
+  $("day-summary").hidden = !ended;
+  if (ended) {
+    $("still-ticket").hidden = true;
+    $("ended-at").textContent = t12(minOfDay(work.state.endedAt));
+    renderTargets();
+    return;
+  }
+  const [text, color, dot] =
+    // Idle time is counted for the portal, not shown here (it matters to
+    // admins only).
+    state === "running"
+      ? ["Tracking", "#34d399", "tt-pulse"]
+      : state === "paused"
+        ? ["On a break", "#fbbf24", ""]
+        : ["Not started", "#a1a1aa", ""];
+  $("state-text").textContent = text;
+  $("status-text").style.color = color;
+  $("state-dot").style.background = color;
+  $("state-dot").className = dot;
+  let sub = "";
+  if (state === "running" && work.state.from) sub = `Since ${t12(minOfDay(work.state.from))}`;
+  else if (state === "paused") sub = `Break · ${hm((now() - work.state.pausedAt) / 60000)} so far`;
+  else if (state === "notStarted" && Number.isFinite(trackerWeek?.usualStartMin)) sub = `Usually starts ~${t12(trackerWeek.usualStartMin).replace(/ [AP]M$/, "")}`;
+  $("session-sub").textContent = sub;
+  timerDisplay.style.color = state === "running" ? "#f4f4f5" : state === "notStarted" ? "#52525b" : "#a1a1aa";
+  startBtn.hidden = state !== "notStarted";
+  stopBtn.hidden = state === "notStarted";
+  endBtn.hidden = state === "notStarted";
+  $("stop-btn-text").textContent = state === "paused" ? "Resume" : "Pause";
+  $("stop-btn-icon").setAttribute("d", state === "paused" ? PLAY : PAUSE);
+  // After a new day's automatic start: is it still yesterday's ticket?
+  $("still-ticket").hidden = !(state === "running" && work.state.ask);
+  $("ticket-section").classList.toggle("asks", !$("still-ticket").hidden);
+  renderTargets();
 }
 
 function setInactiveUI() {
-  timerDisplay.textContent = "00h 00m 00s";
+  timerDisplay.textContent = clock(0);
   renderTicketPicker();
-  statusText.textContent = "No active session";
-  statusText.className = "status-text";
-  startBtn.style.display = "";
   resetStartButton();
-  stopBtn.style.display = "none";
-  endBtn.style.display = "none";
   stopBtn.disabled = true;
-  stopBtn.classList.remove("btn-success");
-  stopBtn.classList.add("btn-danger");
-  stopBtn.innerHTML = "&#10074;&#10074; Pause Session";
   endBtn.disabled = true;
+  renderSession();
 }
 
+// ─── Targets: Today and This week, the coaching line, Mon–Fri ─────────────
+// The week comes from the portal (/api/tracker/week); today's minutes are the
+// portal's last answer plus the live time on this computer (active + manual).
+let trackerWeek = null;
+let weekLoadedAtMs = 0;
+let weekTriedAtMs = 0;
+let weekTimer = null;
+
+function todayManualMin() {
+  return Math.round(manualWindows().reduce((sum, w) => sum + (w.end - w.start), 0) / 60000);
+}
+
+async function loadTrackerWeek() {
+  if (!currentUser || !window.tracker.getTrackerWeek) return;
+  const askedAt = Date.now();
+  weekTriedAtMs = askedAt;
+  try {
+    const token = await currentUser.getIdToken();
+    const res = await window.tracker.getTrackerWeek(token);
+    // Two loads can overlap (sign-in, then a change): the newer one wins.
+    if (res?.ok && res.week?.days?.length && askedAt >= weekLoadedAtMs) {
+      trackerWeek = res.week;
+      weekLoadedAtMs = askedAt;
+      void window.tracker.storeSet("trackerWeek", { uid: currentUser.uid, week: trackerWeek });
+      useWeekForToday(askedAt);
+    }
+  } catch (err) {
+    console.error("Failed to load the week:", err);
+  }
+  renderSession();
+}
+// Today as the week's answer has it, unless an event was answered since it was
+// asked: those answers are newer and exact (this one is in whole minutes). It
+// brings in work on another computer, and manual time when the app opens.
+function useWeekForToday(askedAt) {
+  const today = trackerWeek.days.find((d) => d.today);
+  if ((portalDay?.atMs || 0) >= askedAt) return;
+  if (today && Number.isFinite(today.active)) {
+    const same = portalDay?.date === trackerWeek.today && Math.abs(portalDay.active / 60000 - today.active) < 1;
+    if (!same) portalDay = { uid: currentUser.uid, date: trackerWeek.today, active: today.active * 60000, covered: portalDay?.covered || 0, atMs: askedAt };
+  }
+  if (Array.isArray(trackerWeek.todayManual) && !unsent.waitingManual) {
+    setManualEntries(trackerWeek.today, trackerWeek.todayManual.map((m) => ({ id: m.id, start: Date.parse(m.start), end: Date.parse(m.end), note: m.note, t: m.t })));
+  }
+  renderTodayTotalTime();
+}
+// The last week shown, so the rings appear straight away (and offline).
+async function restoreTrackerWeek(uid) {
+  try {
+    const saved = await window.tracker.storeGet("trackerWeek");
+    if (saved?.uid === uid && saved.week?.mon) trackerWeek = saved.week;
+  } catch (_) {}
+}
+// Every hour, and when the date changes (checked every 15 seconds,
+// which also keeps "Break · Xm so far" current).
+function startWeekRefresh() {
+  clearInterval(weekTimer);
+  weekTimer = setInterval(() => {
+    renderHeaderDate();
+    if (paused()) renderSession(); // "Break · 6m so far"
+    const today = getPkDateString(new Date(now()));
+    const due = Date.now() - weekLoadedAtMs > 60 * 60 * 1000 || (trackerWeek && trackerWeek.today !== today);
+    // A failed load (offline) is tried again once a minute, not every tick.
+    if (due && Date.now() - weekTriedAtMs > 60 * 1000) void loadTrackerWeek();
+  }, 15 * 1000); // often enough for "Break · Xm so far"
+}
+function stopWeekRefresh() {
+  clearInterval(weekTimer);
+  weekTimer = null;
+  trackerWeek = null;
+}
+
+const ringHtml = (r) => `
+  <div role="img" aria-label="${r.aria}" style="display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 8px 10px; border-radius: 14px; background: #141416; border: 1px solid ${r.cardBorder}">
+    <span style="font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: #a1a1aa">${r.label}</span>
+    <span style="position: relative; width: 98px; height: 98px">
+      <svg viewBox="0 0 120 120" width="98" height="98" aria-hidden="true">
+        <circle cx="60" cy="60" r="48" fill="none" stroke="#27272a" stroke-width="11"/>
+        <circle cx="60" cy="60" r="48" fill="none" stroke="${r.color}" stroke-width="11" stroke-linecap="round" stroke-dasharray="${r.dash}" transform="rotate(-90 60 60)"/>
+        ${r.hasExtra ? `<circle cx="60" cy="60" r="48" fill="none" stroke="#a7f3d0" stroke-width="11" stroke-linecap="round" stroke-dasharray="${r.extraDash}" transform="rotate(-90 60 60)"/>` : ""}
+        ${r.hasTick ? `<line x1="60" y1="4" x2="60" y2="20" stroke="#f4f4f5" stroke-width="2.5" stroke-linecap="round" transform="rotate(${r.tickDeg} 60 60)"/>` : ""}
+      </svg>
+      <span style="position: absolute; inset: 0; display: flex; align-items: center; justify-content: center"><span style="display: flex; align-items: baseline; gap: 1px; line-height: 1"><span style="font-size: 24px; font-weight: 700; letter-spacing: -0.02em">${r.pct}</span><span style="font-size: 13px; font-weight: 600; color: #a1a1aa">%</span></span></span>
+    </span>
+    <span style="display: flex; flex-direction: column; align-items: center; gap: 2px; text-align: center"><span style="font-size: 14px; font-weight: 600; color: #f4f4f5">${r.value} <span style="font-weight: 400; color: #a1a1aa">${r.of}</span></span>
+      <span style="display: flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: ${r.subColor}">${r.met ? '<svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>' : ""}${r.sub}</span></span>
+  </div>`;
+const dayHtml = (d) => `
+  <span role="listitem" title="${d.title}" style="display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 2px 5px; border-radius: 10px; background: ${d.bg}; border: 1px solid ${d.border}">
+    <span style="font-size: 11px; font-weight: 600; color: ${d.labelColor}">${d.label}</span>
+    <span aria-hidden="true" style="position: relative; width: 10px; height: 22px; border-radius: 5px; background: ${d.track}; overflow: hidden"><span style="position: absolute; left: 0; right: 0; bottom: 0; height: ${d.fill}; background: ${d.color}"></span><span style="position: absolute; left: 0; right: 0; top: 0; height: ${d.extra}; background: #a7f3d0"></span></span>
+    <span style="font-size: 11px; color: ${d.valueColor}; white-space: nowrap">${d.value}</span>
+  </span>`;
+
+let lastTargetsHtml = "";
+function renderTargets() {
+  const section = $("targets");
+  if (!section) return;
+  const liveMin = todayActiveMin + todayManualMin();
+  const days = trackerWeek ? daysFromWeek(trackerWeek, liveMin) : null;
+  // Day wrapped: today's total even without the week.
+  $("summary-today").textContent = hm(liveMin);
+  if (!days) {
+    section.hidden = true;
+    $("summary-line").textContent = "";
+    return;
+  }
+  const state = sessionState();
+  // Saturday or Sunday: the week has no "today"; the Today ring shows it.
+  const weekendMin = days.some((d) => d.today) || ![0, 6].includes(new Date().getDay()) ? null : liveMin;
+  const t = targets(days, { state, nowMin: minOfDay(Date.now()), weekendMin, noGoal: !trackerWeek.required });
+  section.hidden = false;
+  $("summary-line").textContent = t.endLine;
+  $("summary-line").style.color = t.todayRing.subColor;
+  const html = t.rings.map(ringHtml).join("") + "|" + t.week.map(dayHtml).join("");
+  if (html !== lastTargetsHtml) {
+    lastTargetsHtml = html;
+    $("rings").innerHTML = t.rings.map(ringHtml).join("");
+    $("week-strip").innerHTML = t.week.map(dayHtml).join("");
+  }
+  const coach = $("coach");
+  coach.hidden = !$("banner").hidden || !$("still-ticket").hidden || !t.coach;
+  if (!t.coach) return;
+  coach.style.background = t.coach.bg;
+  coach.style.border = `1px solid ${t.coach.border}`;
+  coach.querySelector("svg").setAttribute("stroke", t.coach.color);
+  $("coach-icon").setAttribute("d", t.coach.icon);
+  $("coach-text").textContent = t.coach.text;
+}
+
+// The design's toast: a check, or an amber warning for a problem.
+const TOAST_BAD = /couldn't|could not|can't|cannot|failed|error|timed out|try again/i;
 function showToast(message) {
   const toast = document.createElement("div");
   toast.className = "toast";
-  toast.textContent = message;
+  toast.setAttribute("role", "status");
+  const bad = TOAST_BAD.test(message);
+  toast.innerHTML = bad
+    ? '<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="#fbbf24" stroke-width="1.8" aria-hidden="true"><path d="M10 6v5M10 14h.01M10 17.5a7.5 7.5 0 1 0 0-15 7.5 7.5 0 0 0 0 15z"/></svg>'
+    : '<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="#34d399" stroke-width="2" aria-hidden="true"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>';
+  toast.appendChild(document.createTextNode(message));
   toastArea.appendChild(toast);
 
   requestAnimationFrame(() =>
@@ -2357,52 +1987,7 @@ function clearTimers() {
   timerInterval = null;
   clearTimeout(screenshotTimeout);
   screenshotTimeout = null;
-  clearMidnightTimer();
-  clearNewSessionTimer();
   stopIdlePoll();
-  if (sessionPersistInterval) {
-    clearInterval(sessionPersistInterval);
-    sessionPersistInterval = null;
-  }
-}
-
-function clearSessionState() {
-  currentSessionId = null;
-  sessionStartTime = null;
-  sessionStartedAtMs = null;
-  elapsedBeforePauseMs = 0;
-  totalIdleMs = 0;
-  isIdle = false;
-  isSessionPaused = false;
-  pausedDueToIdle = false;
-  idleResumeInProgress = false;
-  idleStartedAtMs = null;
-  segmentLog = [];
-  openSegment = null;
-  sessionTaskId = null;
-}
-
-async function clearStoredSession() {
-  await window.tracker.storeSet("sessionId", null);
-  await window.tracker.storeSet("sessionStartTime", null);
-  await window.tracker.storeSet("sessionStartedAtMs", null);
-  await window.tracker.storeSet("sessionUserId", null);
-  await window.tracker.storeSet("sessionElapsedMs", null);
-  await window.tracker.storeSet("sessionIdleMs", null);
-  await window.tracker.storeSet("sessionPaused", null);
-  await window.tracker.storeSet("sessionPersistedAtMs", null);
-  await window.tracker.storeSet("sessionSegments", null);
-  await window.tracker.storeSet("pendingSessionEndAtMs", null);
-}
-
-async function persistSessionState() {
-  await window.tracker.storeSet("sessionStartTime", sessionStartTime);
-  await window.tracker.storeSet("sessionStartedAtMs", sessionStartedAtMs);
-  await window.tracker.storeSet("sessionElapsedMs", elapsedBeforePauseMs);
-  await window.tracker.storeSet("sessionIdleMs", getTrackedIdleMs());
-  await window.tracker.storeSet("sessionPaused", isSessionPaused);
-  await window.tracker.storeSet("sessionSegments", { log: segmentLog, open: openSegment });
-  await window.tracker.storeSet("sessionPersistedAtMs", Date.now());
 }
 
 function friendlyAuthError(err) {
@@ -2422,22 +2007,17 @@ function friendlyAuthError(err) {
 // Admins set these per person in the portal (Activity Tracker → Tracker
 // settings). They apply without a restart.
 
-const manualCard = document.getElementById("today-manual-card");
 const manualTimeValue = document.getElementById("today-manual-time");
-const manualSection = document.getElementById("manual-section");
 const manualList = document.getElementById("manual-list");
-const manualEmpty = document.getElementById("manual-empty");
 const manualAddBtn = document.getElementById("manual-add-btn");
 const manualDialog = document.getElementById("manual-dialog");
 const manualForm = document.getElementById("manual-form");
 const manualFrom = document.getElementById("manual-from");
 const manualTo = document.getElementById("manual-to");
+const manualFor = document.getElementById("manual-for");
 const manualNote = document.getElementById("manual-note");
-const manualPreview = document.getElementById("manual-preview");
 const manualCancel = document.getElementById("manual-cancel");
 const manualSave = document.getElementById("manual-save");
-
-let manualDate = null;
 
 // The portal groups activity by Pakistan-time day.
 function getPkDateString(date = new Date()) {
@@ -2449,41 +2029,20 @@ function getPkDateString(date = new Date()) {
   }).format(date);
 }
 
-function startTrackerSettingsWatch(userId) {
+// The last settings known are kept on this computer, so opening without
+// internet doesn't fall back to the defaults.
+async function startTrackerSettingsWatch(userId) {
   stopTrackerSettingsWatch();
-  stopSettingsWatch = watchTrackerSettings(userId, applyTrackerSettings);
-  ensureRemovedTimeWatch();
-}
-
-// Active time removed today by deleted screenshots (INC-222), kept live so the
-// Today total drops as soon as a screenshot is deleted in the portal.
-let removedTodayMs = 0;
-let removedWatchDate = null;
-let stopRemovedWatch = null;
-
-function stopRemovedTimeWatch() {
-  if (stopRemovedWatch) stopRemovedWatch();
-  stopRemovedWatch = null;
-  removedWatchDate = null;
-  removedTodayMs = 0;
-}
-
-// Starts the watch, or moves it to the new day after midnight.
-function ensureRemovedTimeWatch() {
-  if (!currentUser) return;
-  const today = getPkDateString();
-  // Set before starting: the first answer can arrive straight away and render.
-  if (removedWatchDate === today) return;
-  stopRemovedTimeWatch();
-  removedWatchDate = today;
-  stopRemovedWatch = watchRemovedTimeForDay(currentUser.uid, today, (ms) => {
-    removedTodayMs = ms;
-    renderTodayTotalTime();
+  const saved = await window.tracker.storeGet("trackerSettings");
+  if (saved?.uid === userId) applyTrackerSettings({ ...TRACKER_SETTINGS_DEFAULTS, ...saved.settings });
+  stopSettingsWatch = watchTrackerSettings(userId, (settings) => {
+    if (currentUser?.uid !== userId) return;
+    void window.tracker.storeSet("trackerSettings", { uid: userId, settings });
+    applyTrackerSettings(settings);
   });
 }
 
 function stopTrackerSettingsWatch() {
-  stopRemovedTimeWatch();
   if (stopSettingsWatch) stopSettingsWatch();
   stopSettingsWatch = null;
   trackerSettings = { ...TRACKER_SETTINGS_DEFAULTS };
@@ -2500,91 +2059,69 @@ function applyTrackerSettings(next) {
   // New interval: reschedule the pending screenshot with it.
   if (
     previous.screenshotIntervalMin !== next.screenshotIntervalMin &&
-    currentSessionId &&
-    !isSessionPaused
+    working() &&
+    !paused()
   ) {
     scheduleNextScreenshot();
   }
 
-  if (next.manualTimeAllowed && !previous.manualTimeAllowed) {
-    void loadManualEntries();
-  }
   if (!next.manualTimeAllowed) closeManualDialog();
   renderManualTime();
 }
 
-async function loadManualEntries() {
-  if (!currentUser || !trackerSettings.manualTimeAllowed) return;
-  manualDate = getPkDateString();
-  try {
-    manualEntries = await getManualTimeForDay(currentUser.uid, manualDate);
-    renderTodayTotalTime();
-  } catch (err) {
-    console.error("Failed to load manual time:", err);
-    manualEntries = [];
-  }
+// Today's entries count in the totals even when an admin has turned manual
+// time off (it was added before); the setting only decides adding new ones.
+let manualDate = null;
+function setManualEntries(date, entries) {
+  manualDate = date;
+  manualEntries = entries
+    .map((m) => ({ ...m, start: new Date(m.start), end: new Date(m.end), minutes: Math.round((m.end - m.start) / 60000), note: m.note || "" }))
+    .sort((a, b) => a.start - b.start);
   renderManualTime();
-}
-
-function formatClock(date) {
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
-function formatMinutes(totalMinutes) {
-  const h = Math.floor(totalMinutes / 60);
-  const m = totalMinutes % 60;
-  return `${pad(h)}h ${pad(m)}m`;
 }
 
 function renderManualTime() {
   const show = Boolean(currentUser && trackerSettings.manualTimeAllowed);
-  if (manualCard) manualCard.hidden = !show;
-  if (manualSection) manualSection.hidden = !show;
+  // Footer: the "Manual time" button, or "Manual time is off for you".
+  if (manualAddBtn) manualAddBtn.hidden = !show;
+  const off = document.getElementById("manual-off");
+  if (off) off.hidden = show || !currentUser;
+  // A new day: yesterday's entries no longer belong here.
+  if (manualDate && manualDate !== getPkDateString(new Date(now()))) {
+    manualEntries = [];
+    manualDate = null;
+  }
+  if (manualTimeValue) manualTimeValue.textContent = hm(todayManualMin());
   if (!show || !manualList) return;
 
-  // A new day: yesterday's entries no longer belong here.
-  if (manualDate && manualDate !== getPkDateString()) {
-    manualEntries = [];
-    void loadManualEntries();
-    return;
-  }
-
-  const total = Math.round(
-    manualWindows().reduce((sum, w) => sum + (w.end - w.start), 0) / 60000,
-  );
-  if (manualTimeValue) manualTimeValue.textContent = formatMinutes(total);
-
+  // The sheet's "Added today" list.
+  document.getElementById("manual-entries").hidden = manualEntries.length === 0;
   manualList.replaceChildren(
     ...manualEntries.map((entry) => {
-      const item = document.createElement("li");
+      const item = document.createElement("span");
       item.className = "manual-item";
-
+      const range = `${t12(minOfDay(entry.start.getTime()))} – ${t12(minOfDay(entry.end.getTime()))}`;
       const when = document.createElement("span");
       when.className = "manual-item-when";
-      when.textContent = `${formatClock(entry.start)} – ${formatClock(entry.end)}`;
-
-      const dur = document.createElement("span");
-      dur.className = "manual-item-dur";
-      dur.textContent = formatMinutes(entry.minutes);
-
+      when.textContent = range;
       const note = document.createElement("span");
       note.className = "manual-item-note";
-      note.textContent = entry.note;
+      note.textContent = entry.note && entry.t ? entry.note : `Note · ${entry.note}`;
       note.title = entry.note;
-
+      const dur = document.createElement("span");
+      dur.className = "manual-item-dur";
+      dur.textContent = hm(entry.minutes);
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "manual-item-delete";
-      remove.setAttribute("aria-label", "Delete this entry");
+      remove.setAttribute("aria-label", `Remove ${range}`);
       remove.innerHTML =
-        '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"></path></svg>';
+        '<svg viewBox="0 0 20 20" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15"/></svg>';
       remove.addEventListener("click", () => void removeManualEntry(entry));
-
-      item.append(when, dur, note, remove);
+      item.append(when, note, dur, remove);
       return item;
     }),
   );
-  if (manualEmpty) manualEmpty.hidden = manualEntries.length > 0;
 }
 
 // Today's date at the given "HH:MM" (local time).
@@ -2596,40 +2133,75 @@ function todayAt(hhmm) {
   return date;
 }
 
-// Returns an error message, or "" when the entry is fine.
-function validateManualEntry(start, end) {
-  if (!start || !end) return "Pick a start and end time.";
-  if (end <= start) return "End time must be after start time.";
-  if (end.getTime() > Date.now()) return "You can't add time that hasn't happened yet.";
-
-  const s = start.getTime();
-  const e = end.getTime();
-  const overlaps = (a, b) => s < b && e > a;
-
-  // Overlapping tracked time is fine: manual time replaces it.
-  if (manualEntries.some((x) => overlaps(x.start.getTime(), x.end.getTime()))) {
-    return "This overlaps manual time you already added.";
-  }
-  return "";
+// Active time tracked on this computer today inside [s, e): manual time replaces it, so
+// nothing counts twice.
+function trackedActiveMsIn(s, e) {
+  return work ? work.activeBetween(s, e, now()) : 0;
 }
 
-function updateManualPreview() {
+// The "For" list: a note, then the open tickets (the design's order).
+function renderManualFor(defaultValue) {
+  const tickets = ticketList.tickets || [];
+  const options = [["note", "A note (no ticket)"], ...tickets.map((t) => [t.id, `${t.identifier} · ${t.title}`])];
+  manualFor.replaceChildren(
+    ...options.map(([value, text]) => {
+      const o = document.createElement("option");
+      o.value = value;
+      o.textContent = text;
+      return o;
+    }),
+  );
+  manualFor.value = options.some(([v]) => v === defaultValue) ? defaultValue : "note";
+}
+
+// What the sheet would add: { ok, error, len, overlap } (minutes).
+function manualCheck() {
   const start = todayAt(manualFrom.value);
   const end = todayAt(manualTo.value);
-  const error = validateManualEntry(start, end);
-  manualPreview.classList.toggle("error", Boolean(error));
-  manualPreview.textContent = error
-    ? error
-    : `Adds ${formatMinutes(Math.round((end - start) / 60000))} to today`;
-  manualSave.disabled = Boolean(error);
+  const nowMin = minOfDay(Date.now());
+  if (!start || !end) return { error: "Pick when you started and finished." };
+  const len = Math.round((end - start) / 60000);
+  if (len <= 0) return { error: '"To" has to be after "From".' };
+  if (end.getTime() > Date.now()) return { error: `Manual time can't go past now (${t12(nowMin)}).` };
+  const clash = manualEntries.find((x) => start < x.end && x.start < end);
+  if (clash) return { error: `Overlaps time you already added (${t12(minOfDay(clash.start.getTime()))} – ${t12(minOfDay(clash.end.getTime()))}).` };
+  if (manualFor.value === "note" && !manualNote.value.trim()) return { error: "Add a short note so your admin knows what it was." };
+  const overlap = Math.round(trackedActiveMsIn(start.getTime(), end.getTime()) / 60000);
+  return { ok: true, start, end, len, overlap };
+}
+
+const INFO_ICON = "M10 9v5M10 6h.01M10 17.5a7.5 7.5 0 1 0 0-15 7.5 7.5 0 0 0 0 15z";
+const WARN_ICON = "M10 6v5M10 14h.01M10 17.5a7.5 7.5 0 1 0 0-15 7.5 7.5 0 0 0 0 15z";
+function updateManualPreview(message) {
+  const c = manualCheck();
+  const preview = document.getElementById("manual-preview");
+  document.getElementById("manual-note-field").hidden = manualFor.value !== "note";
+  const text = message
+    ? message
+    : c.ok
+      ? c.overlap
+        ? `${hm(c.len)} of manual time. The tracker already has ${hm(c.overlap)} in that window, which this replaces, so today goes up by ${hm(c.len - c.overlap)}.`
+        : `Adds ${hm(c.len)} to today. Your admin sees it as manual time.`
+      : c.error;
+  const good = c.ok && !message;
+  preview.style.background = good ? "rgba(59,130,246,0.1)" : "rgba(245,158,11,0.08)";
+  preview.style.color = good ? "#bfdbfe" : "#fbbf24";
+  document.getElementById("manual-preview-icon").setAttribute("d", good ? INFO_ICON : WARN_ICON);
+  document.getElementById("manual-preview-text").textContent = text;
+  manualSave.setAttribute("aria-disabled", c.ok ? "false" : "true");
+  manualSave.style.background = c.ok ? "#3b82f6" : "#27272a";
+  manualSave.style.color = c.ok ? "#ffffff" : "#71717a";
+  manualSave.style.cursor = c.ok ? "pointer" : "not-allowed";
+  manualSave.textContent = c.ok ? `Add ${hm(c.len)}` : "Add time";
 }
 
 function openManualDialog() {
   if (!trackerSettings.manualTimeAllowed) return;
   manualForm.reset();
-  manualPreview.textContent = "";
-  manualPreview.classList.remove("error");
   manualSave.disabled = false;
+  renderManualFor(selectedTicket && !isNote(selectedTicket) ? selectedTicket.id : "note");
+  renderManualTime();
+  updateManualPreview();
   manualDialog.hidden = false;
   manualFrom.focus();
 }
@@ -2638,64 +2210,65 @@ function closeManualDialog() {
   if (manualDialog) manualDialog.hidden = true;
 }
 
+// Saved here and sent like everything else, so it works without internet too.
 async function submitManualEntry(event) {
   event.preventDefault();
-  if (!currentUser || !trackerSettings.manualTimeAllowed) return;
-
-  const start = todayAt(manualFrom.value);
-  const end = todayAt(manualTo.value);
-  const note = manualNote.value.trim();
-  const error = validateManualEntry(start, end) || (note ? "" : "Add a short note.");
-  if (error) {
-    manualPreview.textContent = error;
-    manualPreview.classList.add("error");
+  if (!currentUser || !work || !trackerSettings.manualTimeAllowed) return;
+  const c = manualCheck();
+  if (!c.ok) {
+    updateManualPreview();
     return;
   }
-
+  // For a ticket: the ticket's name as the note, and the ticket saved with it.
+  const ticket = manualFor.value === "note" ? null : (ticketList.tickets || []).find((t) => t.id === manualFor.value);
+  const note = ticket ? `${ticket.identifier} · ${ticket.title}` : manualNote.value.trim();
+  const entry = { id: crypto.randomUUID(), start: c.start.getTime(), end: c.end.getTime(), note, t: ticket?.id };
   manualSave.disabled = true;
   try {
-    const date = getPkDateString(start);
-    const id = await addManualTime(currentUser.uid, { date, start, end, note });
-    const added = { id, start, end, minutes: Math.round((end - start) / 60000), note };
-    manualEntries = [...manualEntries, added].sort((a, b) => a.start - b.start);
-    sendTrackerEvent(manualTimeEvent("manual_time.created", added));
+    if (ticket) work.mention(now(), taskFor(ticket));
+    saveWork();
+    await queueManual("manual.added", { id: entry.id, s: entry.start, e: entry.end, note, ...(ticket ? { t: ticket.id } : {}) });
+    setManualEntries(getPkDateString(new Date(now())), [...manualEntries, entry]);
     closeManualDialog();
-    renderManualTime();
     renderTodayTotalTime();
-    showToast("Manual time added.");
+    showToast(`Added ${hm(c.len - c.overlap)} to today`);
   } catch (err) {
     console.error("Failed to add manual time:", err);
-    manualPreview.textContent = "Couldn't save. Check your connection and try again.";
-    manualPreview.classList.add("error");
+    updateManualPreview("Couldn't save. Try again.");
+  } finally {
     manualSave.disabled = false;
   }
 }
 
+// The times typed are the person's own and are never moved with the clock.
+async function queueManual(type, entry) {
+  const event = { id: crypto.randomUUID(), type, at: Math.round(now()), device: deviceId, ...(appVersion ? { app: appVersion } : {}), entry };
+  await addToQueue([{ event, ...(clockChecked ? {} : { fix: ["at"] }) }]);
+  sendSoon();
+}
+
 async function removeManualEntry(entry) {
-  if (!window.confirm(`Delete ${formatClock(entry.start)} – ${formatClock(entry.end)}?`)) {
-    return;
-  }
+  const range = `${t12(minOfDay(entry.start.getTime()))} – ${t12(minOfDay(entry.end.getTime()))}`;
+  if (!window.confirm(`Remove ${range}?`)) return;
   try {
-    await deleteManualTime(entry.id);
-    manualEntries = manualEntries.filter((x) => x.id !== entry.id);
-    sendTrackerEvent(manualTimeEvent("manual_time.deleted", entry));
-    renderManualTime();
+    await queueManual("manual.removed", { id: entry.id, s: entry.start.getTime() });
+    setManualEntries(manualDate, manualEntries.filter((x) => x.id !== entry.id));
     renderTodayTotalTime();
-    showToast("Manual time deleted.");
+    if (!manualDialog.hidden) updateManualPreview();
+    showToast("Manual time removed");
   } catch (err) {
-    console.error("Failed to delete manual time:", err);
-    showToast("Couldn't delete. Try again.");
+    console.error("Failed to remove manual time:", err);
+    showToast("Couldn't remove it. Try again.");
   }
 }
 
 manualAddBtn?.addEventListener("click", openManualDialog);
 manualCancel?.addEventListener("click", closeManualDialog);
+document.getElementById("manual-close")?.addEventListener("click", closeManualDialog);
+document.getElementById("manual-backdrop")?.addEventListener("click", closeManualDialog);
 manualForm?.addEventListener("submit", submitManualEntry);
-manualFrom?.addEventListener("input", updateManualPreview);
-manualTo?.addEventListener("input", updateManualPreview);
-manualDialog?.addEventListener("click", (event) => {
-  if (event.target === manualDialog) closeManualDialog();
-});
+for (const el of [manualFrom, manualTo, manualNote]) el?.addEventListener("input", () => updateManualPreview());
+manualFor?.addEventListener("change", () => updateManualPreview());
 manualDialog?.addEventListener("keydown", (event) => {
   if (event.key === "Escape") closeManualDialog();
 });

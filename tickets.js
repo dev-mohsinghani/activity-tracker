@@ -170,7 +170,7 @@ export function syncedText({ fetchedAtMs, loading, failed }, nowMs) {
 }
 
 // One line for a failed reload, by the portal's error code.
-export function ticketErrorText(error, hasList) {
+export function ticketErrorText(error, hasList, fetchedAtMs = null) {
   if (!error) return "";
   if (error.code === "not_in_linear") {
     return "Your portal email isn't in Linear. Ask your admin to add it.";
@@ -179,7 +179,7 @@ export function ticketErrorText(error, hasList) {
     return "Linear isn't connected to the portal yet.";
   }
   return hasList
-    ? "Couldn't reach Linear. Showing the last saved list."
+    ? `Couldn't reach Linear. Showing tickets from ${fetchedAtMs ? clock(fetchedAtMs) : "earlier"}.`
     : "Couldn't reach Linear. Check your connection and try again.";
 }
 

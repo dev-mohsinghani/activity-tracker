@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <!--
     CSP:
-    - script-src: self + Firebase CDN (gstatic.com)
+    - script-src: self + the import map below (its hash)
     - connect-src: all HTTPS + WSS (Firebase)
     - img-src:     self + data: URIs (screenshots) + https
   -->
@@ -13,351 +13,224 @@
       http-equiv="Content-Security-Policy"
       content="
       default-src 'self';
-      script-src  'self' https://www.gstatic.com;
+      script-src  'self' 'sha256-Z3Fekumk3/pWiG01O5Whw+pktvKQDp0Sd+JwJFkZuyo=';
       connect-src https: wss:;
       style-src   'self' 'unsafe-inline';
       img-src     'self' data: https:;
+      font-src    'self';
     "
     />
-    <title>Team Tracker</title>
+    <title>Activity Tracker</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <!-- ─── Login View ──────────────────────────────────────────── -->
-    <div id="login-view" class="view active">
-      <div class="card">
-        <div class="brand">
-          <div class="brand-icon">
-            <img
-              src="assets/icon.png"
-              alt="Logo"
-              style="width: 100%; height: 100%; object-fit: contain"
-            />
-          </div>
-          <h1 class="brand-title">Activity Tracker</h1>
-          <p class="brand-sub">Sign in to start monitoring</p>
+    <!-- 400px wide like the window, laid out as in the design ("Portal and
+         tracker", Tracker.dc.html). -->
+    <div class="tt" id="app">
+      <!-- ─── Sign in ─────────────────────────────────────────────── -->
+      <div id="login-view" class="view active" style="flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 28px; padding: 40px 36px">
+        <div style="display: flex; flex-direction: column; align-items: center; gap: 14px">
+          <!-- The app's logo (the design has a placeholder ring here). -->
+          <img src="assets/logo.png" alt="" width="44" height="44" style="object-fit: contain" />
+          <span style="display: flex; flex-direction: column; align-items: center; gap: 4px"><span style="display: flex; align-items: center; gap: 8px; font-size: 20px; font-weight: 600">Activity Tracker<span id="dev-badge-login" data-not-in-design hidden class="tt-dev-badge">DEV</span></span><span style="font-size: 13px; color: #a1a1aa">Sign in with your portal account</span></span>
         </div>
-
-        <div class="form-group">
-          <label for="email">Email :</label>
-          <input
-            type="email"
-            id="email"
-            placeholder="you@company.com"
-            autocomplete="email"
-            spellcheck="false"
-          />
-        </div>
-
-        <div class="form-group">
-          <label for="password">Password :</label>
-          <input
-            type="password"
-            id="password"
-            placeholder="••••••••"
-            autocomplete="current-password"
-          />
-        </div>
-
-        <label class="remember-row" for="remember-me">
-          <input type="checkbox" id="remember-me" checked />
-          <span>Remember me</span>
-        </label>
-
-        <p id="login-error" class="error-msg" aria-live="polite"></p>
-
-        <button id="login-btn" class="btn btn-primary">Login</button>
-      </div>
-    </div>
-
-    <!-- ─── Dashboard View ──────────────────────────────────────── -->
-    <div id="dashboard-view" class="view">
-      <div class="dash-header">
-        <div>
-          <p class="dash-label">Logged in as</p>
-          <p id="welcome-msg" class="dash-email">—</p>
-        </div>
-        <button id="logout-btn" class="btn btn-ghost">Logout</button>
-      </div>
-
-      <div class="timer-card">
-        <p class="timer-label">Session Duration</p>
-        <div id="timer-display" class="timer-value">00h 00m 00s</div>
-        <p id="status-text" class="status-text">No active session</p>
-      </div>
-
-      <!-- Working on: the Linear ticket this time goes to, or a note when there
-           is no ticket (ticketPicker.js) -->
-      <section id="ticket-section" class="ticket-section" aria-label="Working on">
-        <div class="ticket-head">
-          <span class="ticket-label">Working on</span>
-          <button id="ticket-note-toggle" class="ticket-note-toggle" type="button">
-            No ticket? Write a note
-          </button>
-        </div>
-        <div class="ticket-bar">
-          <button
-            id="ticket-field"
-            class="ticket-field"
-            type="button"
-            aria-haspopup="listbox"
-            aria-expanded="false"
-            aria-controls="ticket-menu"
-          >
-            <span id="ticket-dot" class="ticket-dot" hidden></span>
-            <span class="ticket-field-text">
-              <span id="ticket-field-meta" class="ticket-field-meta" hidden></span>
-              <span id="ticket-field-title" class="ticket-field-title placeholder"
-                >Choose a Linear ticket</span
-              >
-            </span>
-            <svg class="ticket-chevron" viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
-              <path d="M6 8l4 4 4-4" />
-            </svg>
-          </button>
-          <button
-            id="ticket-reload"
-            class="ticket-reload"
-            type="button"
-            aria-label="Reload tickets from Linear"
-            title="Reload tickets from Linear"
-          >
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-              <path d="M16 10a6 6 0 1 1-1.8-4.3M16 3.5v3.2h-3.2" />
-            </svg>
-          </button>
-        </div>
-        <div id="ticket-note" class="ticket-note" hidden>
-          <!-- The added note: locked until "Edit" -->
-          <div id="ticket-note-current" class="ticket-note-current" hidden>
-            <span class="ticket-field-text">
-              <span class="ticket-field-meta is-note">Note</span>
-              <span id="ticket-note-current-title" class="ticket-field-title"></span>
-            </span>
-            <button id="ticket-note-new" class="ticket-note-edit" type="button" aria-label="Write a new note">
-              <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
-                <path d="M10 4v12M4 10h12" />
-              </svg>
-              New note
-            </button>
-            <button id="ticket-note-edit" class="ticket-note-edit" type="button" aria-label="Edit the note">
-              <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
-                <path d="M13.5 3.5l3 3L7 16H4v-3z" />
-              </svg>
-              Edit
-            </button>
-          </div>
-          <!-- Writing a new note, or editing the added one -->
-          <div id="ticket-note-form" class="ticket-note-form">
-            <label for="ticket-note-input" class="visually-hidden">What are you working on?</label>
-            <input
-              id="ticket-note-input"
-              class="ticket-note-input"
-              type="text"
-              maxlength="120"
-              placeholder="What are you working on? e.g. Client call prep"
-              autocomplete="off"
-              spellcheck="true"
-              aria-describedby="ticket-note-help"
-            />
-            <button id="ticket-note-cancel" class="ticket-note-cancel" type="button" hidden>Cancel</button>
-            <button id="ticket-note-submit" class="ticket-note-submit" type="button" disabled>Add note</button>
-          </div>
-          <span id="ticket-note-help" class="ticket-note-help"
-            >Notes show in the portal as time without a ticket. Pick a ticket when there is one.</span
-          >
-        </div>
-        <div id="ticket-backdrop" class="ticket-backdrop" hidden></div>
-        <div id="ticket-menu" class="ticket-menu" role="listbox" aria-label="Linear tickets" hidden>
-          <label class="ticket-search">
-            <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true">
-              <circle cx="9" cy="9" r="5.5" />
-              <path d="M13 13l4 4" />
-            </svg>
-            <input
-              id="ticket-search"
-              type="search"
-              placeholder="Search by ID or title"
-              aria-label="Search tickets"
-              autocomplete="off"
-            />
-          </label>
-          <div id="ticket-alert" class="ticket-alert" role="alert" hidden>
-            <span id="ticket-alert-text"></span>
-            <button id="ticket-retry" class="ticket-retry" type="button">Try again</button>
-          </div>
-          <div id="ticket-list" class="ticket-list"></div>
-          <div class="ticket-menu-foot">
-            <span id="ticket-synced"></span>
-            <button id="ticket-note-from-menu" class="ticket-note-from-menu" type="button">
-              No ticket? Write a note
-            </button>
-          </div>
-        </div>
-      </section>
-
-      <div class="controls">
-        <button id="start-btn" class="btn btn-success">
-          &#9654; Start Session
-        </button>
-        <button
-          id="stop-btn"
-          class="btn btn-danger"
-          disabled
-          style="display: none"
-        >
-          &#10074;&#10074; Pause Session
-        </button>
-        <button
-          id="end-btn"
-          class="btn btn-danger-outline"
-          disabled
-          style="display: none"
-        >
-          End Session
-        </button>
-      </div>
-      <div class="today-stats-row">
-        <div class="today-total-card">
-          <p class="today-total-label">Today's Active Time</p>
-          <p id="today-total-time" class="today-total-value">00h 00m 00s</p>
-        </div>
-        <div class="today-idle-card">
-          <p class="today-idle-label">Today's Idle Time</p>
-          <p id="today-idle-time" class="today-idle-value">00h 00m 00s</p>
-        </div>
-        <div id="today-manual-card" class="today-manual-card" hidden>
-          <p class="today-manual-label">Today's Manual Time</p>
-          <p id="today-manual-time" class="today-manual-value">00h 00m</p>
-        </div>
-      </div>
-
-      <!-- Manual time: shown only when an admin allows it in the portal -->
-      <section id="manual-section" class="manual-section" hidden>
-        <div class="manual-header">
-          <p class="manual-title">Manual time today</p>
-          <button id="manual-add-btn" class="btn btn-accent-sm" type="button">
-            + Add manual time
-          </button>
-        </div>
-        <ul id="manual-list" class="manual-list"></ul>
-        <p id="manual-empty" class="manual-empty">
-          Add time you worked away from the tracker today.
-        </p>
-      </section>
-
-      <div id="manual-dialog" class="manual-overlay" hidden>
-        <form
-          id="manual-form"
-          class="manual-dialog"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="manual-dialog-title"
-        >
-          <p id="manual-dialog-title" class="manual-dialog-title">
-            Add manual time
-          </p>
-          <p class="manual-dialog-hint">
-            For work you did away from the tracker today.
-          </p>
-          <div class="manual-row">
-            <label class="manual-field"
-              >From
-              <input id="manual-from" type="time" required />
-            </label>
-            <label class="manual-field"
-              >To
-              <input id="manual-to" type="time" required />
-            </label>
-          </div>
-          <label class="manual-field"
-            >Note
-            <input
-              id="manual-note"
-              type="text"
-              maxlength="200"
-              placeholder="e.g. Client meeting, offline"
-              required
-            />
-          </label>
-          <p id="manual-preview" class="manual-preview" aria-live="polite"></p>
-          <div class="manual-actions">
-            <button id="manual-cancel" class="btn btn-ghost" type="button">
-              Cancel
-            </button>
-            <button id="manual-save" class="btn btn-accent-sm" type="submit">
-              Add time
-            </button>
-          </div>
+        <form id="login-form" style="display: flex; flex-direction: column; gap: 14px">
+          <label style="display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #a1a1aa">Email<input id="email" type="email" placeholder="you@company.com" autocomplete="email" spellcheck="false" class="tt-input" style="height: 44px; padding: 0 14px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.12); background: #141416; color: #f4f4f5; font-size: 14px" /></label>
+          <label style="display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #a1a1aa">Password<input id="password" type="password" placeholder="Password" autocomplete="current-password" class="tt-input" style="height: 44px; padding: 0 14px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.12); background: #141416; color: #f4f4f5; font-size: 14px" /></label>
+          <label style="display: flex; align-items: center; gap: 10px; font-size: 13px; color: #d4d4d8; cursor: pointer"><input id="remember-me" type="checkbox" checked style="width: 16px; height: 16px; accent-color: #00a56a; cursor: pointer" />Keep me signed in</label>
+          <p id="login-error" class="error-msg" role="alert" aria-live="polite"></p>
+          <button id="login-btn" type="submit" class="tt-primary" style="height: 46px; margin-top: 6px; border: 0; border-radius: 10px; background: #00a56a; color: #ffffff; font-size: 15px; font-weight: 600; cursor: pointer">Sign in</button>
         </form>
+        <span style="text-align: center; font-size: 12px; color: #71717a">Forgot your password? Ask your admin to reset it in the portal.</span>
       </div>
 
-      <div id="diagnostics" class="diagnostics" role="alert" hidden>
-        <div class="diagnostics-body">
-          <p class="diagnostics-label">Last error</p>
-          <p id="diagnostics-text" class="diagnostics-text"></p>
+      <!-- ─── The app ─────────────────────────────────────────────── -->
+      <div id="dashboard-view" class="view" style="flex: 1; min-height: 0; flex-direction: column">
+        <header style="display: flex; align-items: center; gap: 10px; height: 52px; flex: 0 0 52px; padding: 0 16px; border-bottom: 1px solid rgba(255,255,255,0.06)">
+          <!-- The app's logo (the design has a placeholder ring here). -->
+          <img src="assets/logo.png" alt="" width="22" height="22" style="flex: 0 0 22px; object-fit: contain" />
+          <span style="flex: 1; display: flex; flex-direction: column; line-height: 1.2"><span style="display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600">Activity Tracker<span id="dev-badge" data-not-in-design hidden class="tt-dev-badge">DEV</span></span><span id="date-label" style="font-size: 11px; color: #a1a1aa"></span></span>
+          <span id="sync-pill" title="Everything is saved to the portal" style="display: flex; align-items: center; gap: 6px; font-size: 11px; color: #34d399"><span id="sync-dot" style="width: 7px; height: 7px; border-radius: 50%; background: #34d399"></span><span id="sync-text">Synced</span></span>
+          <span style="position: relative">
+            <button id="account-btn" type="button" class="tt-ghost" aria-haspopup="menu" aria-expanded="false" aria-label="Account. Settings and sign out" style="width: 32px; height: 32px; padding: 0; border-radius: 50%; border: 1px solid rgba(255,255,255,0.14); background: #18181b; color: #f4f4f5; font-size: 13px; font-weight: 600; cursor: pointer"></button>
+            <!-- Not in the design: what the account button opens. -->
+            <span id="account-backdrop" data-not-in-design class="tt-backdrop" hidden></span>
+            <div id="account-menu" data-not-in-design role="menu" aria-label="Account" hidden style="position: absolute; top: 40px; right: 0; z-index: 25; width: 240px; padding: 6px; border-radius: 12px; background: #18181b; border: 1px solid rgba(255,255,255,0.12); box-shadow: 0 18px 40px rgba(0,0,0,0.6); display: flex; flex-direction: column; gap: 2px">
+              <span style="display: flex; flex-direction: column; gap: 2px; padding: 8px 10px 10px; border-bottom: 1px solid rgba(255,255,255,0.08); margin-bottom: 4px"><span id="account-name" style="font-size: 13px; font-weight: 600"></span><span id="welcome-msg" style="font-size: 12px; color: #a1a1aa; overflow: hidden; text-overflow: ellipsis; white-space: nowrap"></span><span id="app-version" style="font-size: 11px; color: #71717a"></span></span>
+              <button id="open-log-btn" type="button" role="menuitem" class="tt-row tt-menu-item">Open the log file</button>
+              <button id="logout-btn" type="button" role="menuitem" class="tt-row tt-menu-item" style="color: #f87171">Sign out</button>
+            </div>
+          </span>
+        </header>
+
+        <!-- Banner (offline, update, permission, an error): one line; it takes
+             the coaching line's place while shown. -->
+        <div id="banner" role="status" hidden style="display: flex; align-items: center; gap: 9px; height: 40px; flex: 0 0 40px; margin: 10px 16px 0; padding: 0 6px 0 12px; border-radius: 10px">
+          <svg id="banner-svg" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke-width="1.7" aria-hidden="true" style="flex: 0 0 15px"><path id="banner-icon" d="" /></svg>
+          <span style="flex: 1; min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis"><span id="banner-title" style="font-weight: 600"></span><span id="banner-text" style="color: #d4d4d8"></span></span>
+          <button id="banner-action" type="button" class="tt-ghost" style="flex: 0 0 auto; height: 28px; padding: 0 10px; border-radius: 7px; background: transparent; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap"></button>
         </div>
-        <button id="open-log-btn" class="btn btn-ghost" type="button">
-          Open log
-        </button>
+
+        <main id="main" style="flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 12px 16px 0">
+          <!-- ─── Working on: a Linear ticket or a note (ticketPicker.js) ─── -->
+          <section id="ticket-section" aria-label="Working on" style="position: relative; display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto">
+            <span style="display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: #a1a1aa"><span>Working on</span><button id="ticket-note-toggle" type="button" class="tt-ghost" style="height: 22px; padding: 0 6px; border: 0; border-radius: 5px; background: transparent; color: #34d399; font-size: 11px; font-weight: 600; letter-spacing: 0; text-transform: none; cursor: pointer">No ticket? Write a note</button></span>
+            <span class="ticket-bar" style="display: flex; gap: 6px">
+              <button id="ticket-field" type="button" class="tt-field" aria-haspopup="listbox" aria-expanded="false" aria-controls="ticket-menu" style="flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; height: 48px; padding: 0 12px; border-radius: 10px; background: #141416; color: #f4f4f5; text-align: left; cursor: pointer">
+                <span id="ticket-dot" class="ticket-dot" hidden style="width: 8px; height: 8px; flex: 0 0 8px; border-radius: 50%"></span>
+                <span style="flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25">
+                  <span id="ticket-field-meta" class="ticket-field-meta" hidden style="font-size: 11px; font-weight: 600; color: #a5b4fc; font-family: ui-monospace, Menlo, Consolas, monospace"></span>
+                  <span id="ticket-field-title" class="ticket-field-title placeholder">Choose a Linear ticket</span>
+                </span>
+                <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="#a1a1aa" stroke-width="1.8" aria-hidden="true" style="flex: 0 0 14px"><path id="ticket-chevron" d="M6 8l4 4 4-4" /></svg>
+              </button>
+              <button id="ticket-reload" type="button" class="tt-ghost ticket-reload" aria-label="Reload tickets from Linear" title="Reload tickets from Linear" style="flex: 0 0 48px; width: 48px; height: 48px; padding: 0; display: flex; align-items: center; justify-content: center; border-radius: 10px; border: 1px solid rgba(255,255,255,0.1); background: transparent; color: #a1a1aa; cursor: pointer"><svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M16 10a6 6 0 1 1-1.8-4.3M16 3.5v3.2h-3.2" /></svg></button>
+            </span>
+
+            <!-- The work started by itself on a new day -->
+            <div id="still-ticket" data-not-in-design hidden role="status" style="display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 6px 6px 6px 12px; border-radius: 10px; background: rgba(59,130,246,0.08); border: 1px solid rgba(59,130,246,0.3); font-size: 12px">
+              <b style="flex: 1; font-weight: 600">Still working on this?</b>
+              <button id="still-change" type="button" class="tt-ghost tt-small">Change</button>
+              <button id="still-yes" type="button" class="tt-small tt-small-primary">Yes</button>
+            </div>
+
+            <!-- A note instead of a ticket -->
+            <div id="ticket-note" hidden style="display: flex; flex-direction: column; gap: 6px">
+              <!-- The added note: locked until "Edit" (not in the design) -->
+              <div id="ticket-note-current" hidden style="display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 6px 0 12px; border-radius: 10px; border: 1px solid rgba(52,211,153,0.5); background: #141416">
+                <span style="flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25"><span style="font-size: 11px; font-weight: 600; color: #34d399">Note</span><span id="ticket-note-current-title" style="font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis"></span></span>
+                <button id="ticket-note-new" type="button" class="tt-ghost tt-small" data-not-in-design aria-label="Write a new note">New note</button>
+                <button id="ticket-note-edit" type="button" class="tt-ghost tt-small" data-not-in-design aria-label="Edit the note">Edit</button>
+              </div>
+              <label id="ticket-note-form" style="position: relative; display: flex; flex-direction: column; gap: 4px">
+                <span style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0)">What are you working on?</span>
+                <input id="ticket-note-input" type="text" maxlength="120" placeholder="What are you working on? e.g. Client call prep" autocomplete="off" spellcheck="true" aria-describedby="ticket-note-help" style="height: 48px; padding: 0 12px; border-radius: 10px; border: 1px solid rgba(52,211,153,0.5); background: #141416; color: #f4f4f5; font-size: 13px" />
+                <!-- Not in the design: the note is added on purpose, never by typing alone. -->
+                <span data-not-in-design style="position: absolute; right: 6px; top: 8px; display: flex; gap: 4px">
+                  <button id="ticket-note-cancel" type="button" class="tt-ghost tt-small" hidden>Cancel</button>
+                  <button id="ticket-note-submit" type="button" class="tt-small tt-small-primary" disabled>Add note</button>
+                </span>
+                <span id="ticket-note-help" style="font-size: 11px; color: #a1a1aa">Notes show in the portal as time without a ticket. Pick a ticket when there is one.</span>
+              </label>
+            </div>
+
+            <!-- Ticket menu -->
+            <span id="ticket-backdrop" class="tt-backdrop" hidden></span>
+            <div id="ticket-menu" role="listbox" aria-label="Linear tickets" hidden style="position: absolute; top: 76px; left: 0; right: 0; z-index: 21; display: flex; flex-direction: column; max-height: 420px; border-radius: 12px; background: #18181b; border: 1px solid rgba(255,255,255,0.12); box-shadow: 0 18px 40px rgba(0,0,0,0.6); overflow: hidden">
+              <label style="display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 12px; border-bottom: 1px solid rgba(255,255,255,0.08)"><svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="#a1a1aa" stroke-width="1.7" aria-hidden="true"><circle cx="9" cy="9" r="5.5" /><path d="M13 13l4 4" /></svg><input id="ticket-search" type="search" aria-label="Search tickets" placeholder="Search by ID or title" autocomplete="off" style="flex: 1; min-width: 0; border: 0; outline: none; background: transparent; color: #f4f4f5; font-size: 13px" /></label>
+              <div id="ticket-alert" role="alert" hidden style="display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: rgba(245,158,11,0.08); border-bottom: 1px solid rgba(245,158,11,0.2); font-size: 12px; color: #fbbf24"><span id="ticket-alert-text" style="flex: 1"></span><button id="ticket-retry" type="button" class="tt-ghost" style="height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid rgba(245,158,11,0.4); background: transparent; color: #fbbf24; font-size: 12px; font-weight: 600; cursor: pointer">Try again</button></div>
+              <div id="ticket-list" style="flex: 1; min-height: 0; overflow-y: auto; padding: 4px 0"></div>
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 8px 8px 12px; border-top: 1px solid rgba(255,255,255,0.08)">
+                <span id="ticket-synced" style="font-size: 11px; color: #71717a"></span>
+                <button id="ticket-note-from-menu" type="button" class="tt-ghost" style="height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.12); background: transparent; color: #f4f4f5; font-size: 12px; cursor: pointer">No ticket? Write a note</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- ─── Session ─────────────────────────────────────────────── -->
+          <section id="session-card" aria-label="Session" style="display: flex; flex-direction: column; gap: 10px; flex: 0 0 auto; padding: 14px 16px; border-radius: 14px; background: #141416; border: 1px solid rgba(255,255,255,0.06)">
+            <span style="display: flex; align-items: center; justify-content: space-between">
+              <span id="status-text" style="display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; color: #a1a1aa"><span id="state-dot" style="width: 8px; height: 8px; border-radius: 50%; background: #a1a1aa"></span><span id="state-text">Not started</span></span>
+              <span id="session-sub" style="font-size: 12px; color: #a1a1aa"></span>
+            </span>
+            <span id="timer-display" style="font-size: 40px; font-weight: 600; letter-spacing: -0.02em; line-height: 1; color: #52525b">0:00:00</span>
+            <span style="display: flex; gap: 8px">
+              <button id="start-btn" type="button" class="tt-primary tt-main-btn"><svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M6 4l10 6-10 6z" /></svg><span id="start-btn-text">Start</span></button>
+              <button id="stop-btn" type="button" class="tt-primary tt-main-btn" hidden><svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor" aria-hidden="true"><path id="stop-btn-icon" d="M6 4h3v12H6zM11 4h3v12h-3z" /></svg><span id="stop-btn-text">Pause</span></button>
+              <button id="end-btn" type="button" class="tt-ghost" hidden style="flex: 0 0 auto; height: 44px; padding: 0 16px; border-radius: 11px; border: 1px solid rgba(255,255,255,0.14); background: transparent; color: #f4f4f5; font-size: 14px; font-weight: 500; cursor: pointer">End</button>
+            </span>
+          </section>
+
+          <!-- Day wrapped -->
+          <section id="day-summary" aria-label="Day summary" hidden style="flex-direction: column; gap: 10px; flex: 0 0 auto; padding: 16px; border-radius: 14px; background: #141416; border: 1px solid rgba(255,255,255,0.06)">
+            <span style="font-size: 12px; font-weight: 600; color: #a1a1aa">Session ended at <span id="ended-at"></span></span>
+            <span style="display: flex; align-items: baseline; gap: 8px"><span id="summary-today" style="font-size: 34px; font-weight: 700; letter-spacing: -0.02em"></span><span style="font-size: 13px; color: #a1a1aa">today</span></span>
+            <span id="summary-line" style="font-size: 13px; font-weight: 600"></span>
+            <button id="new-session-btn" type="button" class="tt-primary" style="height: 44px; border-radius: 11px; border: 1px solid rgba(255,255,255,0.14); background: transparent; color: #f4f4f5; font-size: 14px; font-weight: 600; cursor: pointer">Start a new session</button>
+          </section>
+
+          <!-- ─── Targets ─────────────────────────────────────────────── -->
+          <section id="targets" aria-label="Targets" hidden style="flex-direction: column; gap: 10px; flex: 0 0 auto">
+            <div id="rings" style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px"></div>
+            <div id="coach" style="display: flex; align-items: flex-start; gap: 10px; padding: 9px 12px; border-radius: 12px">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="flex: 0 0 16px; margin-top: 1px"><path id="coach-icon" d="" /></svg>
+              <span id="coach-text" style="font-size: 13px; line-height: 1.45; color: #f4f4f5"></span>
+            </div>
+            <div id="week-strip" role="list" aria-label="This week by day" style="display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px"></div>
+          </section>
+        </main>
+
+        <!-- ─── Today's time + manual ───────────────────────────────── -->
+        <footer style="display: flex; align-items: center; gap: 10px; flex: 0 0 auto; padding: 10px 16px 12px; margin-top: 10px; border-top: 1px solid rgba(255,255,255,0.06)">
+          <span title="Today so far" style="flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; font-size: 11px; color: #a1a1aa; white-space: nowrap">
+            <span style="display: flex; align-items: center; gap: 5px"><span style="width: 7px; height: 7px; border-radius: 2px; background: #00a56a"></span><span id="today-total-time">0m</span> tracked</span>
+            <span style="display: flex; align-items: center; gap: 5px"><span style="width: 7px; height: 7px; border-radius: 2px; background: #3b82f6"></span><span id="today-manual-time">0m</span> manual</span>
+          </span>
+          <button id="manual-add-btn" type="button" class="tt-ghost" hidden style="flex: 0 0 auto; display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 12px; border-radius: 9px; border: 1px solid rgba(96,165,250,0.45); background: transparent; color: #93c5fd; font-size: 12px; font-weight: 600; cursor: pointer"><svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M10 4v12M4 10h12" /></svg>Manual time</button>
+          <span id="manual-off" title="Your admin controls this in the portal" style="flex: 0 0 auto; font-size: 11px; color: #71717a; text-align: right; line-height: 1.3">Manual time<br />is off for you</span>
+        </footer>
+
+        <!-- ─── Manual time sheet ───────────────────────────────────── -->
+        <div id="manual-dialog" hidden>
+          <button id="manual-backdrop" type="button" aria-label="Close" tabindex="-1" style="position: fixed; inset: 0; z-index: 30; border: 0; padding: 0; background: rgba(0,0,0,0.6); cursor: default"></button>
+          <form id="manual-form" role="dialog" aria-modal="true" aria-label="Add manual time" style="position: absolute; left: 0; right: 0; bottom: 0; z-index: 31; display: flex; flex-direction: column; gap: 14px; max-height: calc(100% - 12px); overflow-y: auto; padding: 18px 16px 16px; border-radius: 18px 18px 0 0; background: #18181b; border-top: 1px solid rgba(255,255,255,0.12); box-shadow: 0 -20px 50px rgba(0,0,0,0.5)">
+            <span style="display: flex; align-items: center; justify-content: space-between"><span style="display: flex; flex-direction: column; gap: 2px"><span style="font-size: 16px; font-weight: 600">Add manual time</span><span style="font-size: 12px; color: #a1a1aa">For work away from the tracker today: calls, meetings, offline.</span></span><button id="manual-close" type="button" class="tt-ghost" aria-label="Close" style="width: 32px; height: 32px; padding: 0; display: flex; align-items: center; justify-content: center; border-radius: 8px; border: 0; background: transparent; color: #a1a1aa; cursor: pointer"><svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15" /></svg></button></span>
+
+            <div id="manual-entries" hidden style="display: flex; flex-direction: column; border-radius: 10px; background: #111113; border: 1px solid rgba(255,255,255,0.06)">
+              <span style="padding: 8px 12px 4px; font-size: 11px; font-weight: 600; color: #71717a">Added today</span>
+              <div id="manual-list"></div>
+            </div>
+
+            <span style="display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px">
+              <label style="display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #a1a1aa">From<input id="manual-from" type="time" class="tt-input" style="height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.12); background: #111113; color: #f4f4f5; font-size: 14px; color-scheme: dark" /></label>
+              <label style="display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #a1a1aa">To<input id="manual-to" type="time" class="tt-input" style="height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.12); background: #111113; color: #f4f4f5; font-size: 14px; color-scheme: dark" /></label>
+            </span>
+            <label style="display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #a1a1aa">For
+              <select id="manual-for" class="tt-input" style="height: 44px; padding: 0 10px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.12); background: #111113; color: #f4f4f5; font-size: 13px; color-scheme: dark; cursor: pointer"></select>
+            </label>
+            <label id="manual-note-field" style="display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #a1a1aa">Note<input id="manual-note" maxlength="120" placeholder="e.g. Sprint planning call" class="tt-input" style="height: 44px; padding: 0 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.12); background: #111113; color: #f4f4f5; font-size: 13px" /></label>
+
+            <span id="manual-preview" role="status" style="display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: 10px; font-size: 12px; line-height: 1.45"><svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true" style="flex: 0 0 14px; margin-top: 2px"><path id="manual-preview-icon" d="" /></svg><span id="manual-preview-text"></span></span>
+
+            <span style="display: flex; gap: 8px">
+              <button id="manual-cancel" type="button" class="tt-ghost" style="height: 44px; padding: 0 16px; border-radius: 10px; border: 0; background: transparent; color: #d4d4d8; font-size: 14px; cursor: pointer">Cancel</button>
+              <button id="manual-save" type="submit" class="tt-primary" style="flex: 1; height: 44px; border-radius: 10px; border: 0; font-size: 14px; font-weight: 600">Add time</button>
+            </span>
+          </form>
+        </div>
       </div>
+
+      <!-- ─── A notice over the window (unsent time) ────────────────── -->
+      <div id="notice-sheet" data-not-in-design hidden>
+        <button id="notice-backdrop" type="button" aria-label="Close" tabindex="-1" style="position: fixed; inset: 0; z-index: 30; border: 0; padding: 0; background: rgba(0,0,0,0.6); cursor: default"></button>
+        <div role="dialog" aria-modal="true" aria-labelledby="notice-title" style="position: absolute; left: 0; right: 0; bottom: 0; z-index: 31; display: flex; flex-direction: column; gap: 14px; max-height: calc(100% - 12px); overflow-y: auto; padding: 20px 16px 16px; border-radius: 18px 18px 0 0; background: #18181b; border-top: 1px solid rgba(255,255,255,0.12); box-shadow: 0 -20px 50px rgba(0,0,0,0.5)">
+          <span style="display: flex; flex-direction: column; gap: 4px"><span id="notice-title" style="font-size: 16px; font-weight: 600"></span><span id="notice-text" style="font-size: 13px; line-height: 1.45; color: #a1a1aa"></span></span>
+          <div id="notice-lines" hidden style="display: flex; flex-direction: column; gap: 6px"></div>
+          <span id="notice-after" hidden style="font-size: 13px; color: #a1a1aa"></span>
+          <span style="display: flex; gap: 8px">
+            <button id="notice-second" type="button" class="tt-ghost" style="flex: 1; height: 44px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.14); background: transparent; color: #f4f4f5; font-size: 14px; font-weight: 600; cursor: pointer"></button>
+            <button id="notice-first" type="button" class="tt-primary" style="flex: 1; height: 44px; border-radius: 10px; border: 0; background: #00a56a; color: #ffffff; font-size: 14px; font-weight: 600; cursor: pointer"></button>
+          </span>
+        </div>
+      </div>
+
+      <!-- Toasts: above the footer -->
+      <div id="toast-area" class="toast-area" aria-live="polite"></div>
     </div>
 
-    <!-- ─── Update Banner (fixed, above all views) ───────────────── -->
-    <div
-      id="update-banner"
-      class="update-banner"
-      aria-live="polite"
-      role="status"
-    >
-      <div class="update-banner-content">
-        <div>
-          <p id="update-message" class="update-message"></p>
-          <p id="update-hint" class="update-hint"></p>
-        </div>
-        <button
-          id="update-action-btn"
-          class="btn btn-ghost"
-          type="button"
-          disabled
-        >
-          Restart & Update
-        </button>
-      </div>
-      <div class="update-progress-bar">
-        <div id="update-progress-fill" class="update-progress-fill"></div>
-      </div>
-    </div>
-
-    <!-- ─── Permission Banner (fixed, above all views) ──────────── -->
-    <div
-      id="permission-banner"
-      class="permission-banner"
-      aria-live="polite"
-      role="alert"
-    >
-      <div class="permission-banner-content">
-        <div>
-          <p id="permission-message" class="permission-message"></p>
-        </div>
-        <div class="permission-banner-actions">
-          <button
-            id="permission-action-btn"
-            class="btn btn-primary"
-            type="button"
-          >
-            Open Settings
-          </button>
-          <button id="permission-close-btn" class="btn btn-ghost" type="button">
-            Dismiss
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- ─── Toast Area (fixed, above both views) ────────────────── -->
-    <div id="toast-area" class="toast-area" aria-live="polite"></div>
-
+    <!-- Firebase ships with the app, so it opens without internet. Its files
+         ask for each other by their web address; this points those to ours. If
+         the installed version changes, change it here, in firebase.js and the
+         hash in the CSP above (test/package.test.mjs checks all three). -->
+    <script type="importmap">
+      {
+        "imports": {
+          "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js": "./node_modules/firebase/firebase-app.js",
+          "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js": "./node_modules/firebase/firebase-auth.js",
+          "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js": "./node_modules/firebase/firebase-firestore.js"
+        }
+      }
+    </script>
     <script type="module" src="renderer.js"></script>
   </body>
 </html>

@@ -8,8 +8,14 @@ contextBridge.exposeInMainWorld("tracker", {
   // window.tracker.platform instead of process.platform.
   platform: process.platform,
   takeScreenshot: () => ipcRenderer.invoke("take-screenshot"),
-  uploadScreenshot: (payload) =>
-    ipcRenderer.invoke("upload-screenshot", payload),
+  // Work waiting to be sent (eventQueue.js, pictureStore.js).
+  queueAdd: (uid, items) => ipcRenderer.invoke("queue-add", uid, items),
+  queueStatus: (uid) => ipcRenderer.invoke("queue-status", uid),
+  queueChecked: (uid, diff) => ipcRenderer.invoke("queue-checked", uid, diff),
+  pictureAdd: (uid, item, files) => ipcRenderer.invoke("picture-add", uid, item, files),
+  sendUnsent: (request) => ipcRenderer.invoke("send-unsent", request),
+  portalTime: () => ipcRenderer.invoke("portal-time"),
+  uptimeSeconds: () => ipcRenderer.sendSync("uptime"),
   getActivityContexts: (displayIds) =>
     ipcRenderer.invoke("get-activity-contexts", displayIds),
   getActivityContext: () => ipcRenderer.invoke("get-activity-context"),
@@ -17,8 +23,9 @@ contextBridge.exposeInMainWorld("tracker", {
   getIdleTime: () => ipcRenderer.invoke("get-idle-time"),
   // Open Linear tickets from the portal, signed in with the Firebase ID token.
   getLinearTickets: (idToken) => ipcRenderer.invoke("linear-tickets", idToken),
+  // This week's minutes and goals for the rings, from the portal.
+  getTrackerWeek: (idToken) => ipcRenderer.invoke("tracker-week", idToken),
   getAppVersion: () => ipcRenderer.invoke("app-version"),
-  sendTrackerEvent: (idToken, event) => ipcRenderer.invoke("tracker-event", idToken, event),
   storeGet: (key) => ipcRenderer.invoke("store-get", key),
   storeSet: (key, value) => ipcRenderer.invoke("store-set", key, value),
   showNotification: (title, body) =>
@@ -54,15 +61,12 @@ contextBridge.exposeInMainWorld("tracker", {
     ipcRenderer.on("power-monitor-event", listener);
     return () => ipcRenderer.removeListener("power-monitor-event", listener);
   },
-  onAppClosing: (callback) => {
-    const listener = () => callback();
-    ipcRenderer.on("app-closing", listener);
-    return () => ipcRenderer.removeListener("app-closing", listener);
-  },
+  onWindowHidden: (callback) => ipcRenderer.on("window-hidden", () => callback()),
+  onQuitAsked: (callback) => ipcRenderer.on("quit-asked", () => callback()),
+  quitReady: () => ipcRenderer.send("quit-ready"),
   on: (channel, callback) => {
     const listener = (_event, ...args) => callback(...args);
     ipcRenderer.on(channel, listener);
     return () => ipcRenderer.removeListener(channel, listener);
   },
-  notifyAppClosingDone: () => ipcRenderer.send("app-closing-done"),
 });

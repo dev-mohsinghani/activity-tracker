@@ -130,6 +130,7 @@ export function createTicketPicker({
       return;
     }
     field.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    el("ticket-chevron")?.setAttribute("d", isOpen ? "M6 12l4-4 4 4" : "M6 8l4 4 4-4");
     if (t) {
       fieldDot.style.background = t.status?.color || "#a1a1aa";
       fieldDot.hidden = false;
@@ -174,7 +175,7 @@ export function createTicketPicker({
     if (!isOpen) return;
 
     const hasList = state.tickets.length > 0;
-    const errorLine = state.loading ? "" : ticketErrorText(state.error, hasList);
+    const errorLine = state.loading ? "" : ticketErrorText(state.error, hasList, state.fetchedAtMs);
     alertBox.hidden = !errorLine;
     alertText.textContent = errorLine;
     retryBtn.hidden = state.error?.code === "not_in_linear";
@@ -202,7 +203,7 @@ export function createTicketPicker({
           meta.appendChild(span("ticket-note-tag", "Note"));
         } else {
           meta.appendChild(span("ticket-id", t.identifier));
-          const extra = [t.status?.name, t.project?.name].filter(Boolean).join(" · ");
+          const extra = t.project?.name || "";
           if (extra) meta.appendChild(document.createTextNode(` · ${extra}`));
         }
         text.appendChild(meta);
@@ -232,8 +233,11 @@ export function createTicketPicker({
 
   function fitMenu() {
     // The window is small and fixed: keep the menu inside it.
+    // The design's 420px, less when it would run under the footer (the menu
+    // sits in the scrolling middle part, which clips it).
     const top = field.getBoundingClientRect().bottom + 6;
-    menu.style.maxHeight = `${Math.max(200, window.innerHeight - top - 12)}px`;
+    const bottom = (document.getElementById("main")?.getBoundingClientRect().bottom ?? window.innerHeight) - 8;
+    menu.style.maxHeight = `${Math.min(420, Math.max(200, bottom - top))}px`;
   }
 
   function open() {
@@ -243,8 +247,15 @@ export function createTicketPicker({
     search.value = "";
     fitMenu();
     render();
-    list.querySelector(".ticket-row.selected")?.scrollIntoView({ block: "nearest" });
-    search.focus();
+    // The picked ticket in view, scrolling only the list (not the window).
+    const sel = list.querySelector(".ticket-row.selected");
+    if (sel) {
+      const top = sel.offsetTop - list.offsetTop;
+      if (top < list.scrollTop || top + sel.offsetHeight > list.scrollTop + list.clientHeight) {
+        list.scrollTop = top - (list.clientHeight - sel.offsetHeight) / 2;
+      }
+    }
+    search.focus({ preventScroll: true });
     tick = setInterval(renderSynced, 30 * 1000);
     onOpen?.();
   }

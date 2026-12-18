@@ -16,11 +16,16 @@ files:
   - renderer.js
   - styles.css
   - firebase.js
-  - screenshotStorage.js
+  - workLog.js
+  - eventQueue.js
+  - pictureStore.js
   - manualOverride.js
   - tickets.js
   - ticketPicker.js
+  - targets.js
   - config.js
+  - flavor.js
+  - flavor.json
   - assets/**
   - package.json
   - node_modules/**
