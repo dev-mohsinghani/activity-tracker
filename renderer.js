@@ -138,6 +138,7 @@ function saveWork() {
     sendSoon();
   }
   void window.tracker.storeSet("work", work.state);
+  rememberLastWork();
 }
 
 let sendSoonTimer = null;
@@ -248,8 +249,9 @@ function tick() {
     afterChange();
     if (what === "ended") forgetYesterdaysPick();
   } else if (working()) saveWork();
-  if (work.state.away) void checkPresence();
-  else if (!sendFailed) {
+  if (!working()) void startNewDay();
+  else if (work.state.away) void checkPresence();
+  if (!work.state.away && !sendFailed) {
     // After a failure the retries say it.
     const alive = dueAlive();
     if (alive) void sendUnsent({ alive });
@@ -284,7 +286,7 @@ const startBtn = document.getElementById("start-btn");
 const stopBtn = document.getElementById("stop-btn");
 const endBtn = document.getElementById("end-btn");
 const statusText = document.getElementById("status-text");
-const todayTotalTime = document.getElementById("today-total-time");
+const todayActiveTime = document.getElementById("today-active-time");
 const toastArea = document.getElementById("toast-area");
 const logoutBtn = document.getElementById("logout-btn");
 const rememberCheckbox = document.getElementById("remember-me");
@@ -719,6 +721,7 @@ function keepPickToday() {
 }
 function forgetYesterdaysPick() {
   if (!selectedTicket || selectedTicket.pickedDay === dayKey(now())) return;
+  if (isNote(selectedTicket)) noteMode = false;
   selectedTicket = null;
   void saveSelectedTicket();
   renderTicketPicker();
@@ -1005,7 +1008,7 @@ window.tracker.onPowerEvent(async (eventName) => {
   tick();
   if (eventName === "unlock-screen" || eventName === "display-on") {
     if (work.state.away) {
-      if (eventName === "unlock-screen") comeBack();
+      if (eventName === "unlock-screen") await checkPresence({ here: true });
     } else if (isIdle()) endIdle();
   }
 });
@@ -1058,6 +1061,7 @@ onAuthChange(async (user) => {
       await startTrackerSettingsWatch(uid);
       await restoreTrackerWeek(uid);
       await restoreTicketState(uid);
+      await restoreAutoStart(uid);
     } finally {
       restoring = false;
     }
@@ -1065,11 +1069,12 @@ onAuthChange(async (user) => {
     saveWork();
     afterChange();
     forgetYesterdaysPickIfStopped();
-    if (work.state.away) void checkPresence();
     void sendUnsent();
     void loadTrackerWeek();
     startWeekRefresh();
     void loadTickets({ force: true });
+    if (work.state.away) void checkPresence();
+    else void startNewDay();
     await checkMacOSPermissions();
   } else {
     stopTrackerSettingsWatch();
@@ -1077,6 +1082,9 @@ onAuthChange(async (user) => {
     clearTimeout(retryTimer);
     work = null;
     portalDay = null;
+    autoStart = null;
+    lastWork = null;
+    autoStartTried = "";
     lastLifeMs = 0;
     sendFailed = "";
     unsent = { waiting: 0, pieces: [], pictures: 0, refused: [] };
@@ -1258,7 +1266,7 @@ async function signOutNow() {
     await withTimeout(sendUnsent(), 5000, null);
   }
   try {
-    for (const key of ["selectedTicket", "linearTickets", "todayNotes", "trackerWeek", "portalDay"]) {
+    for (const key of ["selectedTicket", "linearTickets", "todayNotes", "trackerWeek", "portalDay", "lastWork"]) {
       await window.tracker.storeSet(key, null);
     }
     await logoutUser();
@@ -1286,6 +1294,12 @@ startBtn.addEventListener("click", async () => {
     picker.open();
     return;
   }
+  await beginWork();
+});
+
+// Starts on the picked ticket, once the Mac's permissions are there. asks: it
+// starts by itself, so the window asks whether it's still that ticket.
+async function beginWork({ asks = false } = {}) {
   startBtn.disabled = true;
   setStartText("Starting…");
 
@@ -1304,15 +1318,16 @@ startBtn.addEventListener("click", async () => {
     if (problem) {
       showToast(problem);
       resetStartButton();
-      return;
+      return false;
     }
   }
-  if (!work || working()) return;
+  if (!work || working()) return false;
   keepPickToday();
-  work.start(now(), taskFor(selectedTicket));
+  work.start(now(), taskFor(selectedTicket), { asks });
   saveWork();
   afterChange();
-});
+  return true;
+}
 
 stopBtn.addEventListener("click", () => {
   if (!working()) return;
@@ -1337,14 +1352,38 @@ function endWork() {
 
 // Is the person here? Their last input was less than a minute ago.
 const HERE_MS = 60 * 1000;
-async function checkPresence() {
-  if (!work?.state.away) return;
+async function personIsHere() {
   const idleSeconds = Number(await window.tracker.getIdleTime().catch(() => 0));
-  if (!(idleSeconds * 1000 >= HERE_MS)) comeBack();
+  return !(idleSeconds * 1000 >= HERE_MS);
 }
 
-// After sleep, a shutdown, a crash or an update: the work goes on, on the same
-// ticket. On a new day the window asks whether it's still that one.
+// Work that stopped by itself (sleep, a shutdown, a crash, an update) goes on
+// at the next input. On a new day only with auto-start on, on a working day;
+// otherwise the day waits for Start.
+let askingForDay = false;
+async function checkPresence({ here = false } = {}) {
+  if (!work?.state.away || restoring || askingForDay) return;
+  const log = work;
+  const newDay = log.awaySinceEarlierDay(now());
+  if (newDay && !autoStartOn()) return waitForStart();
+  if (!here && !(await personIsHere())) return;
+  if (newDay) {
+    askingForDay = true;
+    const goesOn = await isWorkday().finally(() => (askingForDay = false));
+    if (work !== log || !log.state.away) return;
+    if (!goesOn) return waitForStart();
+  }
+  comeBack();
+}
+function waitForStart() {
+  work.dayOver();
+  saveWork();
+  afterChange();
+  forgetYesterdaysPick();
+}
+
+// The work goes on, on the same ticket. On a new day the window asks whether
+// it's still that one.
 function comeBack() {
   if (!work?.state.away || restoring) return;
   noticeClockChange();
@@ -1352,7 +1391,85 @@ function comeBack() {
   keepPickToday();
   saveWork();
   afterChange();
-  if (!asks) showToast("Tracking again.");
+  if (asks) sayStarted();
+  else showToast("Tracking again.");
+}
+// The window may be hidden, and nobody should be tracked without knowing.
+function sayStarted() {
+  const what = selectedTicket?.identifier || selectedTicket?.title || "your last ticket";
+  void window.tracker.showNotification("Tracking started", `On ${what}. Still working on this?`);
+}
+
+// ─── Auto-start (the switch in the account menu) ────────────────────────────
+// Off until someone turns it on, on this computer, for themselves. On: each
+// working day starts on their last ticket at the first input, also after End.
+let autoStart = null; // { uid, since }: turned on that day, so from the next one
+let lastWork = null; // { uid, day, ticket }: the last day with work, and on what
+// Ended this recently (just before midnight, say): the day isn't new yet.
+const REST_MS = 4 * 60 * 60 * 1000;
+const autoStartOn = () => !!currentUser && autoStart?.uid === currentUser.uid;
+
+async function restoreAutoStart(uid) {
+  const [on, last] = await Promise.all(["autoStart", "lastWork"].map((k) => window.tracker.storeGet(k)));
+  autoStart = on?.uid === uid ? on : null;
+  lastWork = last?.uid === uid ? last : null;
+  renderAutoStart();
+}
+function renderAutoStart() {
+  $("auto-start-btn").setAttribute("aria-checked", autoStartOn() ? "true" : "false");
+}
+$("auto-start-btn").addEventListener("click", () => {
+  if (!currentUser) return;
+  autoStart = autoStartOn() ? null : { uid: currentUser.uid, since: dayKey(now()) };
+  void window.tracker.storeSet("autoStart", autoStart);
+  renderAutoStart();
+});
+
+function rememberLastWork() {
+  if (!working() || work.state.away || !selectedTicket) return;
+  const day = dayKey(now());
+  if (lastWork?.uid === currentUser.uid && lastWork.day === day && lastWork.ticket.id === selectedTicket.id) return;
+  lastWork = { uid: currentUser.uid, day, ticket: { ...selectedTicket } };
+  void window.tracker.storeSet("lastWork", lastWork);
+}
+
+// Not at the weekend, on their day off, a holiday or a full day's leave.
+async function isWorkday() {
+  const weekday = new Date(now()).getDay();
+  if (weekday === 0 || weekday === 6) return false;
+  const today = getPkDateString(new Date(now()));
+  if (trackerWeek?.today !== today) await withTimeout(weekRequest || loadTrackerWeek(), 10000, null);
+  if (trackerWeek?.today === today) {
+    const day = trackerWeek.days.find((d) => d.today);
+    return !!day && !day.off && !day.holiday && !(day.leave && !day.leave.startsWith("Half day"));
+  }
+  // Without internet: their regular days off, from the last week known.
+  const label = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][weekday];
+  return !trackerWeek?.days.find((d) => d.label === label)?.off;
+}
+
+let autoStartTried = ""; // the day it was tried: a missing permission isn't asked for again and again
+async function startNewDay() {
+  if (!work || working() || restoring || askingForDay || startBtn.disabled || noteDraft || !autoStartOn() || !lastWork) return;
+  const log = work;
+  const today = dayKey(now());
+  if (autoStartTried === today || autoStart.since === today || lastWork.day === today) return;
+  if (now() - (log.state.endedAt || 0) < REST_MS || !(await personIsHere())) return;
+  if (askingForDay) return;
+  askingForDay = true;
+  const goesOn = await isWorkday().finally(() => (askingForDay = false));
+  if (!goesOn || work !== log || working() || startBtn.disabled) return;
+  autoStartTried = today;
+  if (selectedTicket?.pickedDay !== today) {
+    if (isNote(lastWork.ticket)) await pickNote(lastWork.ticket.title);
+    else {
+      selectedTicket = { ...lastWork.ticket };
+      noteMode = false;
+      keepPickToday();
+      renderTicketPicker();
+    }
+  }
+  if (await beginWork({ asks: true })) sayStarted();
 }
 $("still-yes").addEventListener("click", () => {
   work?.answered();
@@ -1412,19 +1529,22 @@ function manualWindows() {
 // Today: what the portal has, plus what this computer did since. Manual time
 // replaces the tracked time it covers.
 function renderTodayTotalTime() {
-  if (!todayTotalTime || !work) return;
+  if (!todayActiveTime || !work) return;
   const at = now();
   const today = getPkDateString(new Date(at));
-  // Tracked = active + idle, to match the portal (idle now counts as work).
   const from = Math.max(portalDay?.covered || 0, dayStart(at));
   const windows = manualWindows();
-  const known = portalDay?.date === today ? portalDay.active + (portalDay.idle || 0) : 0;
-  const since = work.activeBetween(from, at, at, windows) + work.idleBetween(from, at, at, windows);
-  const minutes = (known + since) / 60000;
-  // While it runs, whole minutes; after that, rounded like Weekly Hours.
-  todayTrackedMin = working() ? Math.floor(minutes) : Math.round(minutes);
-  // Footer: "2h 10m tracked · 12m manual"; the rings add the two.
-  todayTotalTime.textContent = hm(todayTrackedMin);
+  const known = portalDay?.date === today ? portalDay : null;
+  const active = ((known?.active || 0) + work.activeBetween(from, at, at, windows)) / 60000;
+  const idle = ((known?.idle || 0) + work.idleBetween(from, at, at, windows)) / 60000;
+  // While it runs, whole minutes; after that, rounded like Weekly Hours. The
+  // two always add up to the tracked time: the one growing now takes the rest,
+  // so the other's number stands still.
+  const whole = working() ? Math.floor : Math.round;
+  const min = whole(active + idle);
+  todayTracked = { min, idle: isIdle() ? min - whole(active) : Math.min(min, whole(idle)) };
+  todayActiveTime.textContent = hm(min - todayTracked.idle);
+  $("today-idle-time").textContent = hm(todayTracked.idle);
   if (manualTimeValue) manualTimeValue.textContent = hm(todayManualMin());
   renderTargets();
 }
@@ -1735,7 +1855,8 @@ function setAccountMenu(open) {
 $("account-btn").addEventListener("click", () => setAccountMenu($("account-menu").hidden));
 $("account-backdrop").addEventListener("click", () => setAccountMenu(false));
 $("account-menu").addEventListener("click", (e) => {
-  if (e.target.closest("button")) setAccountMenu(false);
+  // The switch stays open, so the change is seen.
+  if (e.target.closest("button:not([role=menuitemcheckbox])")) setAccountMenu(false);
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("account-menu").hidden) setAccountMenu(false);
@@ -1770,7 +1891,7 @@ async function prefillRememberedEmail() {
 // after End) ─────────────────────────────────────────────────────────────
 const PLAY = "M6 4l10 6-10 6z";
 const PAUSE = "M6 4h3v12H6zM11 4h3v12h-3z";
-let todayTrackedMin = 0; // active + idle so far today (idle counts as work)
+let todayTracked = { min: 0, idle: 0 }; // so far today; min is active + idle
 
 // "running" | "paused" | "notStarted" | "ended" (the targets' moods).
 function sessionState() {
@@ -1842,7 +1963,15 @@ function todayManualMin() {
   return Math.round(manualWindows().reduce((sum, w) => sum + (w.end - w.start), 0) / 60000);
 }
 
-async function loadTrackerWeek() {
+let weekRequest = null; // the load on its way, if any
+function loadTrackerWeek() {
+  const request = readTrackerWeek().finally(() => {
+    if (weekRequest === request) weekRequest = null;
+  });
+  weekRequest = request;
+  return request;
+}
+async function readTrackerWeek() {
   if (!currentUser || !window.tracker.getTrackerWeek) return;
   const askedAt = Date.now();
   weekTriedAtMs = askedAt;
@@ -1902,25 +2031,29 @@ function stopWeekRefresh() {
   trackerWeek = null;
 }
 
+// What shows on hover: the exact active, idle and manual time.
+const tipHtml = (tip, parts) =>
+  `<span class="tt-pop" aria-hidden="true"><b>${tip}</b>${parts.map((p) => `<span><i style="background: ${p.color}"></i>${p.name}<em>${hm(p.min)}</em></span>`).join("")}</span>`;
 const ringHtml = (r) => `
-  <div role="img" aria-label="${r.aria}" style="display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 8px 10px; border-radius: 14px; background: #141416; border: 1px solid ${r.cardBorder}">
+  <div role="img" aria-label="${r.aria}" class="tt-tip" style="display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 8px 10px; border-radius: 14px; background: #141416; border: 1px solid ${r.cardBorder}">
+    ${tipHtml(r.tip, r.parts)}
     <span style="font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: #a1a1aa">${r.label}</span>
     <span style="position: relative; width: 98px; height: 98px">
       <svg viewBox="0 0 120 120" width="98" height="98" aria-hidden="true">
         <circle cx="60" cy="60" r="48" fill="none" stroke="#27272a" stroke-width="11"/>
-        <circle cx="60" cy="60" r="48" fill="none" stroke="${r.color}" stroke-width="11" stroke-linecap="round" stroke-dasharray="${r.dash}" transform="rotate(-90 60 60)"/>
-        ${r.hasExtra ? `<circle cx="60" cy="60" r="48" fill="none" stroke="#a7f3d0" stroke-width="11" stroke-linecap="round" stroke-dasharray="${r.extraDash}" transform="rotate(-90 60 60)"/>` : ""}
+        ${r.arcs.map((a) => `<circle cx="60" cy="60" r="48" fill="none" stroke="${a.color}" stroke-width="11" stroke-dasharray="${a.dash}" stroke-dashoffset="${a.offset}" transform="rotate(-90 60 60)"/>`).join("")}
         ${r.hasTick ? `<line x1="60" y1="4" x2="60" y2="20" stroke="#f4f4f5" stroke-width="2.5" stroke-linecap="round" transform="rotate(${r.tickDeg} 60 60)"/>` : ""}
       </svg>
-      <span style="position: absolute; inset: 0; display: flex; align-items: center; justify-content: center"><span style="display: flex; align-items: baseline; gap: 1px; line-height: 1"><span style="font-size: 24px; font-weight: 700; letter-spacing: -0.02em">${r.pct}</span><span style="font-size: 13px; font-weight: 600; color: #a1a1aa">%</span></span></span>
+      <span style="position: absolute; inset: 0; display: flex; align-items: center; justify-content: center"><span style="display: flex; align-items: baseline; gap: 1px; line-height: 1"><span style="font-size: 24px; font-weight: 700; letter-spacing: -0.02em">${r.pct}</span>${r.of ? '<span style="font-size: 13px; font-weight: 600; color: #a1a1aa">%</span>' : ""}</span></span>
     </span>
     <span style="display: flex; flex-direction: column; align-items: center; gap: 2px; text-align: center"><span style="font-size: 14px; font-weight: 600; color: #f4f4f5">${r.value} <span style="font-weight: 400; color: #a1a1aa">${r.of}</span></span>
       <span style="display: flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: ${r.subColor}">${r.met ? '<svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>' : ""}${r.sub}</span></span>
   </div>`;
 const dayHtml = (d) => `
-  <span role="listitem" title="${d.title}" style="display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 2px 5px; border-radius: 10px; background: ${d.bg}; border: 1px solid ${d.border}">
+  <span role="listitem" aria-label="${d.aria}" class="tt-tip" style="display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 2px 5px; border-radius: 10px; background: ${d.bg}; border: 1px solid ${d.border}">
+    ${tipHtml(d.tip, d.parts)}
     <span style="font-size: 11px; font-weight: 600; color: ${d.labelColor}">${d.label}</span>
-    <span aria-hidden="true" style="position: relative; width: 10px; height: 22px; border-radius: 5px; background: ${d.track}; overflow: hidden"><span style="position: absolute; left: 0; right: 0; bottom: 0; height: ${d.fill}; background: ${d.color}"></span><span style="position: absolute; left: 0; right: 0; top: 0; height: ${d.extra}; background: #a7f3d0"></span></span>
+    <span aria-hidden="true" style="display: flex; flex-direction: column-reverse; width: 12px; height: 26px; border-radius: 5px; background: ${d.track}; overflow: hidden">${d.fills.map((f) => `<span style="flex: none; height: ${f.height}; background: ${f.color}"></span>`).join("")}</span>
     <span style="font-size: 11px; color: ${d.valueColor}; white-space: nowrap">${d.value}</span>
   </span>`;
 
@@ -1928,10 +2061,11 @@ let lastTargetsHtml = "";
 function renderTargets() {
   const section = $("targets");
   if (!section) return;
-  const liveMin = todayTrackedMin + todayManualMin();
-  const days = trackerWeek ? daysFromWeek(trackerWeek, liveMin) : null;
+  const manual = todayManualMin();
+  const live = { min: todayTracked.min + manual, idle: todayTracked.idle, manual };
+  const days = trackerWeek ? daysFromWeek(trackerWeek, live) : null;
   // Day wrapped: today's total even without the week.
-  $("summary-today").textContent = hm(liveMin);
+  $("summary-today").textContent = hm(live.min);
   if (!days) {
     section.hidden = true;
     $("summary-line").textContent = "";
@@ -1939,8 +2073,8 @@ function renderTargets() {
   }
   const state = sessionState();
   // Saturday or Sunday: the week has no "today"; the Today ring shows it.
-  const weekendMin = days.some((d) => d.today) || ![0, 6].includes(new Date().getDay()) ? null : liveMin;
-  const t = targets(days, { state, nowMin: minOfDay(Date.now()), weekendMin, noGoal: !trackerWeek.required });
+  const weekendDay = days.some((d) => d.today) || ![0, 6].includes(new Date().getDay()) ? null : live;
+  const t = targets(days, { state, nowMin: minOfDay(Date.now()), weekendDay, noGoal: !trackerWeek.required });
   section.hidden = false;
   $("summary-line").textContent = t.endLine;
   $("summary-line").style.color = t.todayRing.subColor;

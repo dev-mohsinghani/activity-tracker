@@ -2,7 +2,7 @@
 // scenarios (Tracker.dc.html). Run: npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clock, daysFromWeek, hm, t12, targets } from "../targets.js";
+import { clock, COLORS, daysFromWeek, hm, split, t12, targets } from "../targets.js";
 
 // The design's helper: minutes for Mon–Fri up to today, an 8h goal a day.
 const wk = (mins, todayIdx, opts = {}) =>
@@ -10,6 +10,9 @@ const wk = (mins, todayIdx, opts = {}) =>
     const off = (opts.off || []).includes(k);
     return { label, min: k <= todayIdx ? mins[k] || 0 : 0, tgt: off ? 0 : opts.dayTarget || 480, today: k === todayIdx, future: k > todayIdx, off };
   });
+
+// How much of a ring is coloured, in percent.
+const filled = (r) => Math.round(r.arcs.reduce((n, a) => n + parseFloat(a.dash), 0) / (2 * Math.PI * 48) * 100);
 
 test("formats", () => {
   assert.equal(hm(957), "15h 57m");
@@ -37,10 +40,10 @@ test("tracking: on pace, finishing time", () => {
   assert.equal(t.coach.text, "On pace for the week. 3h 38m to go today, so around 6:20 PM if you keep going.");
 });
 
-test("today's goal met keeps a lighter second lap", () => {
+test("over the goal: the ring is full, the extra is said in words", () => {
   const t = targets(wk([492, 465, 515], 2), { state: "running", nowMin: 18 * 60 + 20 });
   assert.equal(t.rings[0].sub, "+35m extra");
-  assert.equal(t.rings[0].hasExtra, true);
+  assert.equal(filled(t.rings[0]), 100);
   assert.equal(t.coach.text, "Today's goal is met, 35m extra so far. Extra today means a lighter Friday.");
 });
 
@@ -55,9 +58,10 @@ test("week complete", () => {
   assert.equal(t.rings[1].sub, "+1h 25m extra");
 });
 
-test("behind: amber week ring and a catch-up plan", () => {
+test("behind: said in words and a catch-up plan; amber in a ring is idle", () => {
   const t = targets(wk([380, 350, 410, 190], 3), { state: "running", nowMin: 15 * 60 + 10 });
-  assert.equal(t.rings[1].color, "#f59e0b");
+  assert.equal(t.rings[1].sub, "17h 50m to go");
+  assert.deepEqual(t.rings[1].arcs.map((a) => a.color), [COLORS.active]);
   assert.equal(t.coach.text, "A slow start to the week: 5h under. 17h 50m left over 2 days, about 8h 55m a day. Doable.");
 });
 
@@ -78,12 +82,12 @@ test("the portal's week, with today's live minutes", () => {
     { label: "Tue", minutes: 10, goal: 360, today: true, future: false, off: false },
     { label: "Wed", minutes: 0, goal: 0, today: false, future: true, off: true },
   ] };
-  assert.deepEqual(daysFromWeek(week, 95).map((d) => [d.min, d.tgt]), [[300, 360], [95, 360], [0, 0]]);
-  assert.equal(daysFromWeek(null, 1), null);
+  assert.deepEqual(daysFromWeek(week, { min: 95 }).map((d) => [d.min, d.tgt]), [[300, 360], [95, 360], [0, 0]]);
+  assert.equal(daysFromWeek(null, { min: 1 }), null);
 });
 
 test("weekend: the Today ring shows the time with no goal; the week stays Mon–Fri", () => {
-  const t = targets(wk([480, 480, 480, 480, 480], 5), { state: "running", nowMin: 11 * 60, weekendMin: 95 });
+  const t = targets(wk([480, 480, 480, 480, 480], 5), { state: "running", nowMin: 11 * 60, weekendDay: { min: 95, idle: 10, manual: 0 } });
   assert.deepEqual([t.rings[0].value, t.rings[0].of, t.rings[0].pct, t.rings[0].sub], ["1h 35m", "", "–", "Weekend"]);
   assert.equal(t.rings[1].value, "40h");
   assert.match(t.coach.text, /^Weekend\. Time you track today is saved \(1h 35m so far\)/);
@@ -97,4 +101,65 @@ test("no goal (not required to track): hours only, no coaching line", () => {
   assert.equal(t.coach, null);
   assert.deepEqual(t.week.map((d) => d.value), ["5:00", "3:20", "0:50", "—", "—"]);
   assert.equal(t.endLine, "");
+});
+
+// ─── Active, idle and manual ────────────────────────────────────────────────
+
+test("the three always add up to the total, also when the portal rounded them apart", () => {
+  for (const d of [{ min: 280, idle: 35, manual: 30 }, { min: 100, idle: 40, manual: 61 }, { min: 5 }, { min: 0 }, { min: 30, idle: 30, manual: 1 }]) {
+    const parts = split(d);
+    assert.equal(parts.reduce((n, p) => n + p.min, 0), d.min);
+    assert.ok(parts.every((p) => p.min >= 0));
+  }
+});
+
+const mixed = (over = {}) => {
+  const days = wk([480, 455, 280], 2);
+  Object.assign(days[0], { idle: 50 });
+  Object.assign(days[1], { idle: 45, manual: 30 });
+  Object.assign(days[2], { idle: 35, manual: 30, ...over });
+  return days;
+};
+
+test("a ring: green, amber and blue after each other, and the numbers for the hover", () => {
+  const [today, week] = targets(mixed(), { state: "running", nowMin: 15 * 60 }).rings;
+  assert.deepEqual(today.arcs.map((a) => a.color), [COLORS.active, COLORS.idle, COLORS.manual]);
+  assert.equal(filled(today), 58); // 4h 40m of 8h
+  const len = today.arcs.map((a) => parseFloat(a.dash));
+  assert.ok(Math.abs(-today.arcs[2].offset - len[0] - len[1]) < 0.2, "each begins where the last one ends");
+  assert.equal(today.tip, "Today 4h 40m of 8h");
+  assert.deepEqual(today.parts.map((p) => [p.name, hm(p.min)]), [["Active", "3h 35m"], ["Idle", "35m"], ["Manual", "30m"]]);
+  assert.deepEqual(week.parts.map((p) => hm(p.min)), ["17h 5m", "2h 10m", "1h"]);
+  assert.equal(today.aria, "Today: 4h 40m of 8h. 3h 20m to go. active 3h 35m, idle 35m, manual 30m");
+});
+
+test("a weekday: coloured by share, never taller than the bar", () => {
+  const t = targets(mixed({ min: 880, idle: 95, manual: 150 }), { state: "running", nowMin: 23 * 60 });
+  const height = (d) => Math.round(d.fills.reduce((n, f) => n + parseFloat(f.height), 0));
+  assert.deepEqual(t.week.map(height), [100, 95, 100, 0, 0]);
+  assert.equal(t.week[1].tip, "Tue 7h 35m of 8h");
+  assert.equal(t.week[4].tip, "Fri Goal 8h");
+  assert.deepEqual(t.week[4].parts, []);
+  assert.equal(filled(t.rings[0]), 100);
+  assert.equal(t.rings[0].sub, "+6h 40m extra");
+});
+
+test("time on a day off is shown, without a goal", () => {
+  const t = targets(wk([480, 480, 137], 2, { off: [2] }), { state: "running", nowMin: 12 * 60 });
+  assert.deepEqual([t.rings[0].pct, t.rings[0].sub, filled(t.rings[0])], ["–", "Day off", 100]);
+  assert.equal(t.week[2].value, "2:17");
+  assert.equal(t.week[2].tip, "Wed 2h 17m");
+  assert.equal(t.week[2].fills.length, 1);
+});
+
+test("nothing yet: empty rings and bars", () => {
+  const t = targets(wk([0], 0), { state: "notStarted", nowMin: 9 * 60 });
+  assert.deepEqual(t.rings.map((r) => r.arcs), [[], []]);
+  assert.deepEqual(t.week.flatMap((d) => d.fills), []);
+});
+
+test("the portal's idle and manual reach the strip; an answer without them is all active", () => {
+  const d = (label, more) => ({ label, minutes: 100, goal: 480, today: false, future: false, off: false, ...more });
+  const days = daysFromWeek({ days: [d("Mon", { idle: 20, manual: 10 }), d("Tue"), d("Wed", { today: true })] }, { min: 60, idle: 5, manual: 7 });
+  assert.deepEqual(days.map((x) => split(x).map((p) => p.min)), [[70, 20, 10], [100, 0, 0], [48, 5, 7]]);
 });
