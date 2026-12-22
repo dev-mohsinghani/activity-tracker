@@ -7,7 +7,8 @@
 // crash, a dead battery, sleep and an update restart therefore all look the
 // same: the note says running, but nothing was saved for a while. The work
 // then ended at the last saved moment (leave) and goes on when the person is
-// back (comeBack). On a new day they're asked whether it's still this ticket.
+// back (comeBack). On a new day it only goes on with auto-start (else dayOver),
+// and they're asked whether it's still this ticket.
 
 // Nothing saved for this long: the computer was asleep or off.
 export const AWAY_AFTER_MS = 2 * 60 * 1000;
@@ -122,7 +123,8 @@ export function createWorkLog({ uid, saved, device, app, newId }) {
     // What happened since the last call: [{ event, fix? }], for the queue.
     take: () => out.splice(0),
 
-    start(now, task) {
+    // asks: it starts by itself (auto-start), so they're asked about the ticket.
+    start(now, task, { asks = false } = {}) {
       if (w.status !== "stopped") return;
       const at = Math.round(Math.max(now, lastEnd()));
       newDay(at);
@@ -131,6 +133,10 @@ export function createWorkLog({ uid, saved, device, app, newId }) {
       w.ask = null;
       w.pausedAt = null;
       w.endedAt = null;
+      if (asks) {
+        w.ask = { from: at };
+        mark("ask");
+      }
       set("seen", at);
       tell(task, at);
       openBlock("a", at, task?.key);
@@ -224,12 +230,24 @@ export function createWorkLog({ uid, saved, device, app, newId }) {
       closeBlock(Math.max(atMs, w.open?.s ?? 0), "away", known);
       w.away = true;
     },
+    // Away since an earlier day? (A block that ended at midnight belongs to
+    // the day before.)
+    awaySinceEarlierDay(now) {
+      return w.status === "running" && w.away && !sameDay((lastEnd() || w.seen || now) - 1, Math.max(now, lastEnd()));
+    },
+    // That day's work is over: it already ended when it was last saved.
+    dayOver() {
+      if (w.status !== "running" || !w.away) return;
+      w.status = "stopped";
+      w.away = false;
+      w.ask = null;
+      w.endedAt = lastEnd() || w.seen;
+    },
     // The person is back. A new day starts a new stretch and asks.
     comeBack(now, task) {
       if (w.status !== "running" || !w.away) return { asks: false };
       const at = Math.round(Math.max(now, lastEnd()));
-      // (A block that ended at midnight belongs to the day before.)
-      const asks = !sameDay((lastEnd() || w.seen || at) - 1, at);
+      const asks = log.awaySinceEarlierDay(now);
       if (asks) {
         newDay(at);
         w.ask = { from: at };

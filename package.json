@@ -1,6 +1,6 @@
 {
   "name": "employee-tracker",
-  "version": "1.0.14",
+  "version": "1.0.15",
   "description": "Employee activity tracker with screenshot monitoring",
   "main": "main.js",
   "scripts": {

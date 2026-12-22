@@ -242,6 +242,12 @@ const hhmm = (ms) => new Date(ms).toTimeString().slice(0, 5);
 const blocks = () => fb.portal.blocks().filter((b) => b.e - b.s > 45e3).map((b) => `${b.k} ${hhmm(b.s + 30e3)}-${hhmm(b.e + 30e3)} ${b.t}`);
 const sent = (type) => fb.portal.events.filter((e) => e.type === type);
 const day = (ms) => fb.portal.day(key(ms));
+// The bottom row: "3h 35m" active, idle or manual, in minutes.
+const shown = (app, what) => {
+  const [, h, m] = /^(?:(\d+)h)? ?(?:(\d+)m)?$/.exec(app.text(`today-${what}-time`));
+  return (Number(h) || 0) * 60 + (Number(m) || 0);
+};
+const autoStartOn = (sinceMs = at(1, 9)) => ({ store: new Map([["autoStart", { uid: "u1", since: key(sinceMs) }]]) });
 const near = (a, b, slack, what) => assert.ok(Math.abs(a - b) <= slack, `${what}: ${a} isn't near ${b}`);
 
 function reset(more = {}) {
@@ -268,7 +274,7 @@ test("A: a day with a break: the portal has exactly what was worked, and the win
   await advance(1 * H, { working: true });
   await app.click("end-btn");
   near(mins(day(at(15, 9)).active), 180, 0, "active");
-  assert.equal(app.text("today-total-time"), "3h");
+  assert.equal(app.text("today-active-time"), "3h");
   assert.equal(app.text("sync-text"), "Synced");
   assert.equal(app.els["day-summary"].hidden, false, "Day wrapped");
   assert.deepEqual(fb.portal.refused, []);
@@ -284,9 +290,9 @@ test("A: away from the keyboard: idle from the last input, then active again", a
   const d = day(at(15, 9));
   near(mins(d.idle), 40, 1, "idle");
   near(mins(d.active), 80, 1, "active");
-  // "Today" now counts active + idle (idle is work under option 2): ~2h.
-  const fmt = (ms) => { const t = Math.round(ms / MIN); const h = Math.floor(t / 60); const m = t % 60; return h ? (m ? `${h}h ${m}m` : `${h}h`) : `${m}m`; };
-  assert.equal(app.text("today-total-time"), fmt(d.active + d.idle));
+  near(shown(app, "active"), 80, 1, "active in the window");
+  near(shown(app, "idle"), 40, 1, "idle in the window");
+  assert.equal(shown(app, "active") + shown(app, "idle"), Math.round((d.active + d.idle) / MIN), "they add up");
 });
 
 test("A: a 2-minute screen lock counts as 2 minutes idle", async () => {
@@ -306,7 +312,7 @@ test("A: the live total never counts the same minute twice while answers come in
   for (let m = 5; m <= 120; m += 5) {
     await advance(5 * MIN, { working: true });
     if (m === 60) await pick(TICKETS[1]);
-    const text = app.text("today-total-time");
+    const text = app.text("today-active-time");
     const [, h, mm] = /^(?:(\d+)h)? ?(?:(\d+)m)?$/.exec(text);
     near((Number(h) || 0) * 60 + (Number(mm) || 0), m, 1, `after ${m} minutes`);
   }
@@ -344,8 +350,8 @@ for (const platform of ["win32", "darwin"]) {
     assert.deepEqual(fb.portal.refused, []);
   });
 
-  test(`B (${platform}): off overnight: yesterday is right, today starts at the first input and asks`, async () => {
-    await begin(at(15, 9), { platform });
+  test(`B (${platform}): off overnight: yesterday is right, with auto-start, today starts at the first input and asks`, async () => {
+    await begin(at(15, 9), { platform, ...autoStartOn() });
     await advance(8 * H, { working: true });
     fb.autoPick = false;
     const app = await launch(at(16, 8)); // the app opens, nobody is there yet
@@ -382,7 +388,7 @@ for (const platform of ["win32", "darwin"]) {
 }
 
 test("B: 'Still working on this?' answered with another ticket: the time since the start moves there", async () => {
-  await begin(at(15, 9));
+  await begin(at(15, 9), autoStartOn());
   await advance(1 * H, { working: true });
   fb.autoPick = false;
   fb.lastInputMs = at(16, 9);
@@ -399,7 +405,7 @@ test("B: 'Still working on this?' answered with another ticket: the time since t
 
 test("B: lid closed overnight with the timer running: every worked hour is kept, the night isn't counted", async () => {
   for (const wakeFirst of [true, false]) {
-    const app = await begin(at(15, 9));
+    const app = await begin(at(15, 9), autoStartOn());
     await advance(8 * H, { working: true });
     await app.power("suspend");
     sleep(at(16, 9));
@@ -435,10 +441,155 @@ test("B: working past midnight is split there; nobody there at midnight waits fo
   await app.click("end-btn");
   assert.deepEqual(blocks(), ["a 23:00-00:00 iss-218", "a 00:00-00:10 iss-218"]);
 
-  const app2 = await begin(at(17, 22));
+  const app2 = await begin(at(17, 22), autoStartOn());
   await advance(3 * H, { working: false });
   assert.equal(app2.state().away, true);
   assert.equal(blocks().some((b) => b.startsWith("i 00:")), false, "no idle time on the new day");
+});
+
+// ─── Auto-start (account menu): how a new day begins ────────────────────────
+
+// Tuesday 15 September with an hour of work on the second ticket, then End.
+const workedAndEnded = async (more = {}) => {
+  reset({ autoPick: false, ...more });
+  fb.lastInputMs = at(15, 9);
+  const app = await launch(at(15, 9));
+  await pick(TICKETS[1]);
+  await app.click("start-btn");
+  await advance(1 * H, { working: true });
+  await app.click("end-btn");
+  return app;
+};
+// The portal's week, today being `ms`.
+const weekAt = (ms, today = {}) => ({
+  today: key(ms), mon: key(ms), required: true, weeklyHours: 40, usualStartMin: null,
+  days: [{ date: key(ms), label: "Wed", today: true, future: false, minutes: 0, active: 0, idle: 0, manual: 0, goal: 480, off: false, ...today }],
+});
+const openOn = async (ms, more = {}) => {
+  Object.assign(fb, { lastInputMs: ms, week: weekAt(ms) }, more);
+  const app = await launch(ms);
+  await advance(1 * MIN, { working: true });
+  return app;
+};
+
+test("S: off (the default): work cut off yesterday stays yesterday's, and today waits for Start", async () => {
+  for (const open of [true, false]) {
+    let app = await begin(at(15, 9));
+    await advance(2 * H, { working: true });
+    fb.autoPick = false;
+    if (open) sleep(at(16, 9)); // the lid was closed, the app stayed open
+    else app = await launch(at(16, 9));
+    await advance(5 * MIN, { working: true });
+    assert.equal(app.state().status, "stopped");
+    assert.equal(app.text("start-btn-text"), "Choose a ticket to start");
+    near(mins(day(at(15, 9)).active), 120, 1, "yesterday");
+    assert.equal(day(at(16, 9)).active, 0);
+    assert.deepEqual(fb.portal.refused, []);
+    // And it starts like any day.
+    await pick(TICKETS[0]);
+    await app.click("start-btn");
+    assert.equal(app.els["still-ticket"].hidden, true);
+    await advance(10 * MIN, { working: true });
+    await app.click("end-btn");
+    near(mins(day(at(16, 9)).active), 10, 0, "today");
+  }
+});
+
+test("S: on: the next day starts on the last ticket, also after End, says so and asks", async () => {
+  await workedAndEnded(autoStartOn());
+  const app = await openOn(at(16, 9));
+  assert.equal(app.state().status, "running");
+  assert.equal(app.els["still-ticket"].hidden, false);
+  assert.deepEqual(fb.notes, ["Tracking started"]);
+  await pick(TICKETS[0]); // "Change": the time since the start moves
+  await advance(9 * MIN, { working: true });
+  await app.click("end-btn");
+  assert.deepEqual(blocks(), ["a 09:00-10:00 iss-215", "a 09:00-09:10 iss-218"]);
+  // Ended today: it doesn't start a second time.
+  await advance(5 * H, { working: true });
+  assert.equal(app.state().status, "stopped");
+  assert.deepEqual(errors, []);
+});
+
+test("S: on, with the app left open overnight: starts when they're back, not before", async () => {
+  const app = await workedAndEnded(autoStartOn());
+  fb.week = weekAt(at(16, 9));
+  await advance(20 * H, { working: false }); // 6 AM, nobody there
+  assert.equal(app.state().status, "stopped");
+  await advance(1 * MIN, { working: true });
+  assert.equal(app.state().status, "running");
+});
+
+test("S: on: ended just before midnight and still at the computer: no new day yet", async () => {
+  reset({ ...autoStartOn(), autoPick: false });
+  fb.lastInputMs = at(15, 23);
+  const app = await launch(at(15, 23));
+  await pick(TICKETS[0]);
+  await app.click("start-btn");
+  await advance(50 * MIN, { working: true });
+  await app.click("end-btn");
+  await advance(2 * H, { working: true });
+  assert.equal(app.state().status, "stopped");
+});
+
+test("S: on: not on a day off, a holiday or leave; a half day's leave is a working day", async () => {
+  for (const [today, status] of [[{ off: true, goal: 0 }, "stopped"], [{ holiday: "Eid", goal: 0 }, "stopped"], [{ leave: "Annual leave", goal: 0 }, "stopped"], [{ leave: "Half day (morning)", goal: 240 }, "running"]]) {
+    await workedAndEnded(autoStartOn());
+    const app = await openOn(at(16, 9), { week: weekAt(at(16, 9), today) });
+    assert.equal(app.state().status, status, JSON.stringify(today));
+  }
+});
+
+test("S: on: work cut off on Friday doesn't go on at the weekend; Monday starts", async () => {
+  await begin(at(18, 9), autoStartOn());
+  await advance(1 * H, { working: true });
+  fb.autoPick = false;
+  const saturday = await openOn(at(19, 11));
+  assert.equal(saturday.state().status, "stopped");
+  const monday = await openOn(at(21, 9));
+  assert.equal(monday.state().status, "running");
+  assert.equal(day(at(19, 11)).active, 0);
+});
+
+test("S: on, without internet: starts on a working day, not on a regular day off", async () => {
+  for (const [off, status] of [[false, "running"], [true, "stopped"]]) {
+    await workedAndEnded({ ...autoStartOn(), week: weekAt(at(15, 9), { off }) }); // its one day is labelled Wed
+    const app = await openOn(at(16, 9), { offline: true, week: null });
+    assert.equal(app.state().status, status);
+  }
+});
+
+test("S: the last thing was a note: the new day goes on with that note", async () => {
+  reset({ ...autoStartOn(), autoPick: false });
+  fb.lastInputMs = at(15, 9);
+  const app = await launch(at(15, 9));
+  await noteMode();
+  await addNote("Client call prep");
+  await app.click("start-btn");
+  await advance(1 * H, { working: true });
+  await app.click("end-btn");
+  const next = await openOn(at(16, 9));
+  assert.equal(next.state().status, "running");
+  assert.equal(fb.pickerState.selected.title, "Client call prep");
+});
+
+test("S: the switch: works from the next day, is kept, is one person's, and signing out keeps it", async () => {
+  const app = await workedAndEnded();
+  assert.equal(fb.store.get("autoStart"), undefined);
+  await app.click("auto-start-btn");
+  assert.deepEqual(fb.store.get("autoStart"), { uid: "u1", since: key(at(15, 9)) });
+  await advance(6 * H, { working: true });
+  assert.equal(app.state().status, "stopped", "not the day it was turned on");
+  await app.click("auto-start-btn");
+  assert.equal(fb.store.get("autoStart"), undefined);
+  await app.click("auto-start-btn");
+  await app.click("logout-btn");
+  assert.ok(fb.store.get("autoStart"));
+  assert.equal(fb.store.get("lastWork"), undefined);
+  Object.assign(fb, { lastInputMs: at(16, 9), week: weekAt(at(16, 9)) });
+  await launch(at(16, 9), { uid: "u2" });
+  await advance(1 * MIN, { working: true });
+  assert.notEqual(fb.store.get("work")?.status, "running", "someone else isn't tracked by it");
 });
 
 test("B: Quit from the menu ends the work and sends it; closing the window says it goes on, once", async () => {
@@ -475,14 +626,14 @@ test("C: a whole day without internet: nothing is lost, and all of it arrives", 
   await pick(TICKETS[1]);
   await advance(1 * H, { working: true });
   assert.equal(app.text("sync-text"), "Offline");
-  assert.equal(app.text("today-total-time"), "2h");
+  assert.equal(app.text("today-active-time"), "2h");
   await app.click("end-btn");
   assert.equal(fb.portal.events.length, 0);
   await app.online();
   assert.equal(app.pending().waiting, 0);
   assert.equal(app.text("sync-text"), "Synced");
   assert.deepEqual(blocks(), ["a 09:00-10:00 iss-218", "a 10:00-11:00 iss-215"]);
-  assert.equal(app.text("today-total-time"), "2h");
+  assert.equal(app.text("today-active-time"), "2h");
 });
 
 test("C: Wi-Fi without internet still says Offline", async () => {
@@ -497,7 +648,7 @@ test("C: Wi-Fi without internet still says Offline", async () => {
 });
 
 test("C: shut down offline, opened offline, then online: both days are right", async () => {
-  await begin(at(15, 9), { offline: true });
+  await begin(at(15, 9), { offline: true, ...autoStartOn() });
   await advance(3 * H, { working: true });
   fb.autoPick = false;
   fb.lastInputMs = at(16, 9);
@@ -849,7 +1000,7 @@ test("N: added with or without internet; replaces tracked time; removed gives it
   const [m] = sent("manual.added");
   assert.deepEqual([m.entry.note, mins(m.entry.e - m.entry.s)], ["meeting with Zoya", 60]);
   near(mins(day(at(22, 13)).active), 90, 11, "tracked time it covers is replaced");
-  assert.equal(app.text("today-total-time"), "1h 31m");
+  assert.equal(app.text("today-active-time"), "1h 31m");
 
   await add("09:00", "09:30", "", "iss-215");
   assert.equal(sent("manual.added")[1].entry.t, "iss-215");
@@ -1018,7 +1169,7 @@ test("W: today's time from another computer and today's manual time are there wh
   };
   fb.lastInputMs = ms;
   const app = await launch(ms);
-  assert.equal(app.text("today-total-time"), "2h");
+  assert.equal(app.text("today-active-time"), "2h");
   assert.equal(app.text("today-manual-time"), "30m");
   await pick(TICKETS[0]);
   await app.click("start-btn");

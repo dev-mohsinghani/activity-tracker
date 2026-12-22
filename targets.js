@@ -2,10 +2,11 @@
 // (design "Portal and tracker", Tracker.dc.html). A port of the design's own
 // rules. Pure: no DOM, no Electron, so it runs in tests.
 //
-// Hours = active + manual time. A day is
-//   { label: "Mon", min, tgt, today, future, off }
-// with minutes worked and that day's goal (0 = no goal: day off, holiday,
-// leave), from the portal's /api/tracker/week plus the live time today.
+// Hours = active + idle + manual time. A day is
+//   { label: "Mon", min, idle, manual, tgt, today, future, off }
+// with minutes worked (min, all three together) and that day's goal (0 = no
+// goal: day off, holiday, leave), from the portal's /api/tracker/week plus the
+// live time today.
 
 export const hm = (m) => {
   m = Math.max(0, Math.round(m));
@@ -37,21 +38,47 @@ export const t12 = (m) => {
 
 const C = 2 * Math.PI * 48; // ring circumference (r = 48 in a 120 box)
 
-function ring(label, worked, target, opts) {
+// Green, amber and blue mean the same as in the portal.
+export const COLORS = { active: "#00a56a", idle: "#c98500", manual: "#3b82f6" };
+
+// The three parts of some worked minutes. Each number is rounded on its own
+// before it gets here, so active is what's left: they always add up to min.
+export function split({ min = 0, idle = 0, manual = 0 }) {
+  const m = Math.min(min, manual || 0);
+  const i = Math.min(min - m, idle || 0);
+  return [
+    { name: "Active", min: min - m - i, color: COLORS.active },
+    { name: "Idle", min: i, color: COLORS.idle },
+    { name: "Manual", min: m, color: COLORS.manual },
+  ];
+}
+const spoken = (parts) => parts.map((p) => `${p.name.toLowerCase()} ${hm(p.min)}`).join(", ");
+
+function ring(label, time, target, opts) {
+  const worked = time.min;
+  const parts = split(time);
   const p = target ? worked / target : 0;
   const met = target > 0 && worked >= target;
-  const main = Math.min(1, p);
-  const extra = p > 1 ? Math.min(1, p - 1) : 0;
+  // Over the goal (or without one) the ring is full, shared by the three.
+  const full = target ? Math.min(1, p) : 1;
+  let at = 0;
+  const arcs = parts
+    .filter((x) => x.min > 0)
+    .map((x) => {
+      const len = (x.min / worked) * full * C;
+      const arc = { color: x.color, dash: `${len.toFixed(1)} ${C.toFixed(1)}`, offset: (-at).toFixed(1) };
+      at += len;
+      return arc;
+    });
   const r = {
     label,
     value: hm(worked),
     of: target ? `/ ${hm(target)}` : "",
     pct: target ? String(Math.floor(p * 100)) : "–",
     met,
-    dash: `${(main * C).toFixed(1)} ${C.toFixed(1)}`,
-    hasExtra: extra > 0.004,
-    extraDash: `${(extra * C).toFixed(1)} ${C.toFixed(1)}`,
-    color: main <= 0 ? "transparent" : opts.behind ? "#f59e0b" : "#00a56a",
+    arcs,
+    parts,
+    tip: `${label} ${hm(worked)}${target ? ` of ${hm(target)}` : ""}`,
     cardBorder: met ? "rgba(52,211,153,0.35)" : "rgba(255,255,255,0.06)",
     hasTick: Boolean(opts.tick) && !met && opts.tick < target,
     tickDeg: opts.tick ? ((opts.tick / target) * 360).toFixed(1) : "0",
@@ -66,7 +93,7 @@ function ring(label, worked, target, opts) {
     r.sub = `${hm(target - worked)} to go`;
     r.subColor = opts.behind ? "#fbbf24" : "#d4d4d8";
   }
-  r.aria = `${label}: ${hm(worked)}${target ? ` of ${hm(target)}. ${r.sub}` : ""}`;
+  r.aria = `${label}: ${hm(worked)}${target ? ` of ${hm(target)}. ${r.sub}` : ""}. ${spoken(parts)}`;
   return r;
 }
 
@@ -88,13 +115,14 @@ const TONE = {
 //   days: Mon–Fri as above (today's min already includes the live time)
 //   state: "running" | "paused" | "notStarted" | "ended"
 //   nowMin: minutes after midnight now (for "around 6:40 PM")
-//   weekendMin: minutes tracked today when today is Saturday or Sunday (the
-//     strip and the week stay Monday to Friday, like Weekly Hours)
+//   weekendDay: today's { min, idle, manual } when today is Saturday or Sunday
+//     (the strip and the week stay Monday to Friday, like Weekly Hours)
 //   noGoal: not required to track (admins, no weekly hours): hours only
-export function targets(days, { state, nowMin, weekendMin = null, noGoal = false }) {
-  const weekend = weekendMin !== null;
-  const today = weekend ? { min: weekendMin, tgt: 0, label: "" } : days.find((d) => d.today) || { min: 0, tgt: 0, label: "" };
-  const weekWorked = days.reduce((s, d) => s + d.min, 0);
+export function targets(days, { state, nowMin, weekendDay = null, noGoal = false }) {
+  const weekend = weekendDay !== null;
+  const today = weekend ? { ...weekendDay, tgt: 0, label: "" } : days.find((d) => d.today) || { min: 0, tgt: 0, label: "" };
+  const total = (k) => days.reduce((s, d) => s + (d[k] || 0), 0);
+  const weekWorked = total("min");
   const weekTarget = days.reduce((s, d) => s + d.tgt, 0);
   // Where you'd be if every earlier day hit its goal.
   const byNow = days.reduce((s, d) => s + (!d.today && !d.future ? d.tgt : 0), 0);
@@ -104,14 +132,14 @@ export function targets(days, { state, nowMin, weekendMin = null, noGoal = false
 
   const behind = !isLastDay && byNow > 0 && weekWorked - today.min < byNow - 60 && weekWorked < weekTarget;
   const behindBy = byNow - (weekWorked - today.min);
-  const todayRing = ring("Today", today.min, today.tgt, { offText: noGoal ? "No goal" : weekend ? "Weekend" : "Day off" });
-  const weekRing = ring("This week", weekWorked, weekTarget, { tick: byNow + (state === "ended" ? today.tgt : 0), behind, offText: "No goal" });
+  const todayRing = ring("Today", today, today.tgt, { offText: noGoal ? "No goal" : weekend ? "Weekend" : "Day off" });
+  const weekRing = ring("This week", { min: weekWorked, idle: total("idle"), manual: total("manual") }, weekTarget, { tick: byNow + (state === "ended" ? today.tgt : 0), behind, offText: "No goal" });
 
   // One sentence for this moment.
   const todayLeft = Math.max(0, today.tgt - today.min);
   const weekLeft = Math.max(0, weekTarget - weekWorked);
   let c;
-  if (weekend) c = ["cup", "calm", `Weekend. Time you track today is saved${weekendMin ? ` (${hm(weekendMin)} so far)` : ""}; your week goal counts Monday to Friday.`];
+  if (weekend) c = ["cup", "calm", `Weekend. Time you track today is saved${today.min ? ` (${hm(today.min)} so far)` : ""}; your week goal counts Monday to Friday.`];
   else if (state === "paused") c = ["clock", "calm", `Breaks are fine. ${todayLeft ? `${hm(todayLeft)} left for today when you're back.` : "Today's goal is already done."}`];
   else if (weekWorked >= weekTarget && weekTarget) c = ["spark", "push", `Week complete, ${hm(weekWorked - weekTarget)} over your ${hm(weekTarget)}. Anything more is a bonus: log it, then enjoy the weekend.`];
   else if (isLastDay && today.min >= today.tgt && weekLeft > 0) c = ["flag", "push", `Today's goal is done. Just ${hm(weekLeft)} more and you close the week at ${hm(weekTarget)}. You're at ${Math.floor((weekWorked / weekTarget) * 100)}%.`];
@@ -122,21 +150,32 @@ export function targets(days, { state, nowMin, weekendMin = null, noGoal = false
   else c = ["trend", "good", `On pace for the week. ${hm(todayLeft)} to go today, so around ${t12(Math.round((nowMin + todayLeft) / 5) * 5)} if you keep going.`];
   const tone = TONE[c[1]];
 
+  // A day without a goal (off, holiday, leave) is drawn against a usual one.
+  const usual = Math.max(...days.map((d) => d.tgt), 0) || 480;
   const week = days.map((d) => {
-    const p = d.tgt ? d.min / d.tgt : 0;
-    const color = d.today ? "#00a56a" : p >= 1 ? "#00a56a" : p >= 0.9 ? "#22c55e" : d.min ? "#f59e0b" : "#3f3f46";
+    const parts = split(d);
+    const base = Math.max(d.tgt || usual, d.min);
+    const worked = !d.future && d.min > 0;
+    const quiet = d.future || (d.off && !worked);
+    const what = quiet
+      ? d.off
+        ? "Day off"
+        : d.tgt
+          ? `Goal ${hm(d.tgt)}`
+          : "No goal"
+      : `${hm(d.min)}${d.tgt ? ` of ${hm(d.tgt)}` : ""}`;
     return {
       label: d.label,
-      value: d.off ? "Off" : d.future ? (noGoal ? "—" : hm(d.tgt)) : d.min ? hmShort(d.min) : "—",
-      fill: `${d.off || d.future ? 0 : Math.min(1, p) * 100}%`,
-      extra: `${p > 1 ? Math.min(0.3, p - 1) * 100 : 0}%`,
-      color,
-      track: d.off ? "transparent" : "#27272a",
+      value: worked ? hmShort(d.min) : d.off ? "Off" : d.future ? (noGoal ? "—" : hm(d.tgt)) : "—",
+      fills: worked ? parts.filter((p) => p.min > 0).map((p) => ({ color: p.color, height: `${((p.min / base) * 100).toFixed(1)}%` })) : [],
+      parts: worked ? parts : [],
+      tip: `${d.label} ${what}`,
+      aria: `${d.label}: ${what}${worked ? `. ${spoken(parts)}` : ""}`,
+      track: quiet && d.off ? "transparent" : "#27272a",
       bg: d.today ? "rgba(0,165,106,0.08)" : "transparent",
       border: d.today ? "rgba(0,165,106,0.45)" : "rgba(255,255,255,0.05)",
       labelColor: d.today ? "#f4f4f5" : "#a1a1aa",
-      valueColor: d.future || d.off ? "#71717a" : "#d4d4d8",
-      title: `${d.label}: ${d.off ? "regular day off" : d.future ? `goal ${hm(d.tgt)}` : `${hm(d.min)} of ${hm(d.tgt)}`}`,
+      valueColor: quiet ? "#71717a" : "#d4d4d8",
     };
   });
 
@@ -162,12 +201,16 @@ export function targets(days, { state, nowMin, weekendMin = null, noGoal = false
 }
 
 // The portal's week (GET /api/tracker/week) as the strip's days, with today's
-// minutes replaced by the live number on this computer.
-export function daysFromWeek(week, todayLiveMin) {
+// numbers ({ min, idle, manual }) replaced by the live ones on this computer.
+export function daysFromWeek(week, live) {
   if (!week?.days?.length) return null;
   return week.days.map((d) => ({
     label: d.label,
-    min: d.today ? Math.max(todayLiveMin, 0) : d.future ? 0 : d.minutes,
+    ...(d.today
+      ? { min: Math.max(live.min, 0), idle: live.idle || 0, manual: live.manual || 0 }
+      : d.future
+        ? { min: 0, idle: 0, manual: 0 }
+        : { min: d.minutes, idle: d.idle || 0, manual: d.manual || 0 }),
     tgt: d.goal,
     today: d.today,
     future: d.future,
