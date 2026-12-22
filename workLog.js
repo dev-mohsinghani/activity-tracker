@@ -102,6 +102,21 @@ export function createWorkLog({ uid, saved, device, app, newId }) {
     set("from", fromMs);
   };
 
+  // Time of one kind ("a" active, "i" idle) between two moments, with the given
+  // windows (manual time) taken out so nothing is counted twice.
+  const between = (kind, s, e, now, without = []) => {
+    let ms = 0;
+    for (const b of log.all(now)) {
+      if (b.k !== kind) continue;
+      const from = Math.max(s, b.s);
+      const to = Math.min(e, b.e);
+      if (to <= from) continue;
+      ms += to - from;
+      for (const m of without) ms -= Math.max(0, Math.min(to, m.end) - Math.max(from, m.start));
+    }
+    return Math.max(0, ms);
+  };
+
   const log = {
     state: w,
     // What happened since the last call: [{ event, fix? }], for the queue.
@@ -320,16 +335,11 @@ export function createWorkLog({ uid, saved, device, app, newId }) {
     },
     // Active time between two moments, without the given windows (manual time).
     activeBetween(s, e, now, without = []) {
-      let ms = 0;
-      for (const b of log.all(now)) {
-        if (b.k !== "a") continue;
-        const from = Math.max(s, b.s);
-        const to = Math.min(e, b.e);
-        if (to <= from) continue;
-        ms += to - from;
-        for (const m of without) ms -= Math.max(0, Math.min(to, m.end) - Math.max(from, m.start));
-      }
-      return Math.max(0, ms);
+      return between("a", s, e, now, without);
+    },
+    // Idle time between two moments (idle now counts toward the day's total).
+    idleBetween(s, e, now, without = []) {
+      return between("i", s, e, now, without);
     },
     // Clock times for a piece of the timer ("minute 10 to 20"): breaks are cut
     // out, and what hasn't happened yet is taken to run on from now.

@@ -220,7 +220,7 @@ function applyAnswer(result) {
   const covered = Math.max(result.covered || 0, portalDay?.covered || 0);
   const day = result.days?.[today];
   if (day) {
-    portalDay = { uid: currentUser.uid, date: today, active: day.active, covered, atMs: Date.now() };
+    portalDay = { uid: currentUser.uid, date: today, active: day.active, idle: day.idle || 0, covered, atMs: Date.now() };
     if (!result.unsent?.waitingManual) setManualEntries(today, day.manualEntries.map((m) => ({ id: m.id, start: m.s, end: m.e, note: m.note, t: m.t })));
   } else if (portalDay) portalDay.covered = covered;
   // An entry the portal refused doesn't count (its time shows as not sent).
@@ -1415,13 +1415,16 @@ function renderTodayTotalTime() {
   if (!todayTotalTime || !work) return;
   const at = now();
   const today = getPkDateString(new Date(at));
-  const known = portalDay?.date === today ? portalDay.active : 0;
-  const since = work.activeBetween(Math.max(portalDay?.covered || 0, dayStart(at)), at, at, manualWindows());
+  // Tracked = active + idle, to match the portal (idle now counts as work).
+  const from = Math.max(portalDay?.covered || 0, dayStart(at));
+  const windows = manualWindows();
+  const known = portalDay?.date === today ? portalDay.active + (portalDay.idle || 0) : 0;
+  const since = work.activeBetween(from, at, at, windows) + work.idleBetween(from, at, at, windows);
   const minutes = (known + since) / 60000;
   // While it runs, whole minutes; after that, rounded like Weekly Hours.
-  todayActiveMin = working() ? Math.floor(minutes) : Math.round(minutes);
+  todayTrackedMin = working() ? Math.floor(minutes) : Math.round(minutes);
   // Footer: "2h 10m tracked · 12m manual"; the rings add the two.
-  todayTotalTime.textContent = hm(todayActiveMin);
+  todayTotalTime.textContent = hm(todayTrackedMin);
   if (manualTimeValue) manualTimeValue.textContent = hm(todayManualMin());
   renderTargets();
 }
@@ -1441,7 +1444,7 @@ function startIdlePoll() {
       const idleMs = Number.isFinite(idleSeconds) ? idleSeconds * 1000 : 0;
       if (!working() || paused() || work.state.away) return;
       if (idleMs >= getIdleThresholdMs() && !isIdle()) {
-        startIdle(idleMs); // counted for the portal; not shown here (admins only)
+        startIdle(idleMs); // idle counts toward the day's total, same as the portal
       } else if (isIdle() && now() - idleMs > work.state.open.s + IDLE_INPUT_TOLERANCE_MS) {
         // Back only once there has been input since idle began. A plain
         // "under 15 min" check would end a screen-lock idle 10s after it starts.
@@ -1767,7 +1770,7 @@ async function prefillRememberedEmail() {
 // after End) ─────────────────────────────────────────────────────────────
 const PLAY = "M6 4l10 6-10 6z";
 const PAUSE = "M6 4h3v12H6zM11 4h3v12h-3z";
-let todayActiveMin = 0;
+let todayTrackedMin = 0; // active + idle so far today (idle counts as work)
 
 // "running" | "paused" | "notStarted" | "ended" (the targets' moods).
 function sessionState() {
@@ -1868,7 +1871,7 @@ function useWeekForToday(askedAt) {
   if ((portalDay?.atMs || 0) >= askedAt) return;
   if (today && Number.isFinite(today.active)) {
     const same = portalDay?.date === trackerWeek.today && Math.abs(portalDay.active / 60000 - today.active) < 1;
-    if (!same) portalDay = { uid: currentUser.uid, date: trackerWeek.today, active: today.active * 60000, covered: portalDay?.covered || 0, atMs: askedAt };
+    if (!same) portalDay = { uid: currentUser.uid, date: trackerWeek.today, active: today.active * 60000, idle: (today.idle || 0) * 60000, covered: portalDay?.covered || 0, atMs: askedAt };
   }
   if (Array.isArray(trackerWeek.todayManual) && !unsent.waitingManual) {
     setManualEntries(trackerWeek.today, trackerWeek.todayManual.map((m) => ({ id: m.id, start: Date.parse(m.start), end: Date.parse(m.end), note: m.note, t: m.t })));
@@ -1927,7 +1930,7 @@ let lastTargetsHtml = "";
 function renderTargets() {
   const section = $("targets");
   if (!section) return;
-  const liveMin = todayActiveMin + todayManualMin();
+  const liveMin = todayTrackedMin + todayManualMin();
   const days = trackerWeek ? daysFromWeek(trackerWeek, liveMin) : null;
   // Day wrapped: today's total even without the week.
   $("summary-today").textContent = hm(liveMin);
