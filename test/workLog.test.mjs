@@ -238,6 +238,16 @@ test("active time between two moments leaves out idle, breaks and manual time", 
   assert.equal(log.activeBetween(at(15, 9, 30), now, now, [{ start: at(15, 9, 40), end: at(15, 10, 40) }]), 60 * MIN - 30 * MIN);
 });
 
+test("idle time between two moments can be summed (idle now counts as work)", () => {
+  const log = started();
+  log.idle(at(15, 10, 20), at(15, 10)); // idle began at 10:00
+  log.active(at(15, 10, 30)); // back at 10:30, so 30 minutes idle
+  const now = at(15, 11);
+  assert.equal(log.idleBetween(at(15, 9), now, now), 30 * MIN);
+  // A manual window over the idle is taken out, so a minute isn't counted twice.
+  assert.equal(log.idleBetween(at(15, 9), now, now, [{ start: at(15, 10, 10), end: at(15, 10, 25) }]), 30 * MIN - 15 * MIN);
+});
+
 test("alive: what runs now, or that it's paused", () => {
   const log = started();
   assert.equal(log.alive(at(15, 9, 10)).open.s, at(15, 9));
