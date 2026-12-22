@@ -19,9 +19,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # An Intel Mac: on 17 Dec 2026 GitHub had no Apple chip Mac (macos-latest)
-        # free in six tries. The app is universal, so either kind builds it.
-        os: [macos-15-intel, windows-latest, ubuntu-latest]
+        # GitHub had no free macos-latest on 17 Dec 2026 and no free macos-15-intel
+        # on 22 Dec (job cancelled: "not acquired by Runner"). The app is universal,
+        # so any Mac builds it; switch the label again if this pool runs dry.
+        os: [macos-26-intel, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
