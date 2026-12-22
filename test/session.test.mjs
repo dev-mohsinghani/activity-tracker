@@ -284,7 +284,9 @@ test("A: away from the keyboard: idle from the last input, then active again", a
   const d = day(at(15, 9));
   near(mins(d.idle), 40, 1, "idle");
   near(mins(d.active), 80, 1, "active");
-  assert.equal(app.text("today-total-time"), `${Math.floor(Math.round(d.active / MIN) / 60)}h ${Math.round(d.active / MIN) % 60}m`);
+  // "Today" now counts active + idle (idle is work under option 2): ~2h.
+  const fmt = (ms) => { const t = Math.round(ms / MIN); const h = Math.floor(t / 60); const m = t % 60; return h ? (m ? `${h}h ${m}m` : `${h}h`) : `${m}m`; };
+  assert.equal(app.text("today-total-time"), fmt(d.active + d.idle));
 });
 
 test("A: a 2-minute screen lock counts as 2 minutes idle", async () => {
