@@ -1795,8 +1795,6 @@ function renderSession() {
     return;
   }
   const [text, color, dot] =
-    // Idle time is counted for the portal, not shown here (it matters to
-    // admins only).
     state === "running"
       ? ["Tracking", "#34d399", "tt-pulse"]
       : state === "paused"
