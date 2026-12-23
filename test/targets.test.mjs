@@ -2,7 +2,7 @@
 // scenarios (Tracker.dc.html). Run: npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clock, COLORS, daysFromWeek, hm, split, t12, targets } from "../targets.js";
+import { clock, COLORS, daysFromWeek, hm, shares, split, t12, targets } from "../targets.js";
 
 // The design's helper: minutes for Mon–Fri up to today, an 8h goal a day.
 const wk = (mins, todayIdx, opts = {}) =>
@@ -127,18 +127,18 @@ test("a ring: green, amber and blue after each other, and the numbers for the ho
   assert.equal(filled(today), 58); // 4h 40m of 8h
   const len = today.arcs.map((a) => parseFloat(a.dash));
   assert.ok(Math.abs(-today.arcs[2].offset - len[0] - len[1]) < 0.2, "each begins where the last one ends");
-  assert.equal(today.tip, "Today 4h 40m of 8h");
+  assert.equal(today.tip, "4h 40m of 8h · 58%");
   assert.deepEqual(today.parts.map((p) => [p.name, hm(p.min)]), [["Active", "3h 35m"], ["Idle", "35m"], ["Manual", "30m"]]);
   assert.deepEqual(week.parts.map((p) => hm(p.min)), ["17h 5m", "2h 10m", "1h"]);
-  assert.equal(today.aria, "Today: 4h 40m of 8h. 3h 20m to go. active 3h 35m, idle 35m, manual 30m");
+  assert.equal(today.aria, "Today: 4h 40m of 8h · 58%. 3h 20m to go. active 3h 35m 77%, idle 35m 12%, manual 30m 11%");
 });
 
 test("a weekday: coloured by share, never taller than the bar", () => {
   const t = targets(mixed({ min: 880, idle: 95, manual: 150 }), { state: "running", nowMin: 23 * 60 });
   const height = (d) => Math.round(d.fills.reduce((n, f) => n + parseFloat(f.height), 0));
   assert.deepEqual(t.week.map(height), [100, 95, 100, 0, 0]);
-  assert.equal(t.week[1].tip, "Tue 7h 35m of 8h");
-  assert.equal(t.week[4].tip, "Fri Goal 8h");
+  assert.equal(t.week[1].tip, "7h 35m of 8h · 94%");
+  assert.equal(t.week[4].tip, "Goal 8h");
   assert.deepEqual(t.week[4].parts, []);
   assert.equal(filled(t.rings[0]), 100);
   assert.equal(t.rings[0].sub, "+6h 40m extra");
@@ -148,8 +148,31 @@ test("time on a day off is shown, without a goal", () => {
   const t = targets(wk([480, 480, 137], 2, { off: [2] }), { state: "running", nowMin: 12 * 60 });
   assert.deepEqual([t.rings[0].pct, t.rings[0].sub, filled(t.rings[0])], ["–", "Day off", 100]);
   assert.equal(t.week[2].value, "2:17");
-  assert.equal(t.week[2].tip, "Wed 2h 17m");
+  assert.equal(t.week[2].tip, "2h 17m");
   assert.equal(t.week[2].fills.length, 1);
+});
+
+test("the hover's percentages: over the goal, no goal, day off, still to come, nothing tracked", () => {
+  const t = targets(wk([520, 0, 137, 0, 0], 2, { off: [2, 3] }), { state: "running", nowMin: 12 * 60 });
+  assert.deepEqual(t.week.map((d) => d.tip), ["8h 40m of 8h · 108%", "0m of 8h · 0%", "2h 17m", "Day off", "Goal 8h"]);
+  assert.deepEqual(t.week.map((d) => d.parts.length), [3, 0, 3, 0, 0]);
+  assert.equal(t.rings[0].tip, "2h 17m");
+  const none = targets(wk([0], 0), { state: "notStarted", nowMin: 9 * 60 }).rings[0];
+  assert.deepEqual([none.tip, none.parts], ["0m of 8h · 0%", []]);
+  assert.equal(none.aria, "Today: 0m of 8h · 0%. 8h to go");
+});
+
+test("the shares always add up to 100%, and a tiny one isn't 0%", () => {
+  const of = (min, idle, manual) => shares(split({ min, idle, manual })).map((p) => p.share);
+  assert.deepEqual(of(520, 70, 20), ["83%", "13%", "4%"]);
+  assert.deepEqual(of(300, 100, 100), ["34%", "33%", "33%"]);
+  assert.deepEqual(of(480, 0, 1), ["100%", "0%", "<1%"]);
+  assert.deepEqual(of(60, 0, 0), ["100%", "0%", "0%"]);
+  assert.deepEqual(of(0, 0, 0), []);
+  for (let min = 1; min < 600; min += 7) {
+    const sum = of(min, min / 3, min / 5).reduce((n, x) => n + (x === "<1%" ? 0 : parseInt(x)), 0);
+    assert.equal(sum, 100);
+  }
 });
 
 test("nothing yet: empty rings and bars", () => {

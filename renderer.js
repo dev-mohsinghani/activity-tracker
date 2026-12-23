@@ -2055,12 +2055,17 @@ function stopWeekRefresh() {
   trackerWeek = null;
 }
 
-// What shows on hover: the exact active, idle and manual time.
-const tipHtml = (tip, parts) =>
-  `<span class="tt-pop" aria-hidden="true"><b>${tip}</b>${parts.map((p) => `<span><i style="background: ${p.color}"></i>${p.name}<em>${hm(p.min)}</em></span>`).join("")}</span>`;
+// What shows on hover, in the style of the portal's dashboard charts: hours
+// against the goal, then active, idle and manual with their share.
+const tipHtml = ({ label, tip, parts }) => {
+  const worked = parts.filter((p) => p.min > 0);
+  const bar = worked.length ? `<span class="tt-pop-bar">${worked.map((p) => `<span style="flex: ${p.min} 1 0; background: ${p.color}"></span>`).join("")}</span>` : "";
+  const rows = parts.map((p) => `<span class="tt-pop-row"><i style="background: ${p.color}"></i>${p.name}<em>${hm(p.min)}</em><span>${p.share.replace("<", "&lt;")}</span></span>`);
+  return `<span class="tt-pop" aria-hidden="true"><b>${label}</b><span>${tip}</span>${bar}${rows.join("")}</span>`;
+};
 const ringHtml = (r) => `
-  <div role="img" aria-label="${r.aria}" class="tt-tip" style="display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 8px 10px; border-radius: 14px; background: #141416; border: 1px solid ${r.cardBorder}">
-    ${tipHtml(r.tip, r.parts)}
+  <div role="img" aria-label="${r.aria.replaceAll("<", "&lt;")}" class="tt-tip" style="display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 8px 10px; border-radius: 14px; background: #141416; border: 1px solid ${r.cardBorder}">
+    ${tipHtml(r)}
     <span style="font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: #a1a1aa">${r.label}</span>
     <span style="position: relative; width: 98px; height: 98px">
       <svg viewBox="0 0 120 120" width="98" height="98" aria-hidden="true">
@@ -2074,8 +2079,8 @@ const ringHtml = (r) => `
       <span style="display: flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: ${r.subColor}">${r.met ? '<svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>' : ""}${r.sub}</span></span>
   </div>`;
 const dayHtml = (d) => `
-  <span role="listitem" aria-label="${d.aria}" class="tt-tip" style="display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 2px 5px; border-radius: 10px; background: ${d.bg}; border: 1px solid ${d.border}">
-    ${tipHtml(d.tip, d.parts)}
+  <span role="listitem" aria-label="${d.aria.replaceAll("<", "&lt;")}" class="tt-tip" style="display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 2px 5px; border-radius: 10px; background: ${d.bg}; border: 1px solid ${d.border}">
+    ${tipHtml(d)}
     <span style="font-size: 11px; font-weight: 600; color: ${d.labelColor}">${d.label}</span>
     <span aria-hidden="true" style="display: flex; flex-direction: column-reverse; width: 12px; height: 26px; border-radius: 5px; background: ${d.track}; overflow: hidden">${d.fills.map((f) => `<span style="flex: none; height: ${f.height}; background: ${f.color}"></span>`).join("")}</span>
     <span style="font-size: 11px; color: ${d.valueColor}; white-space: nowrap">${d.value}</span>
