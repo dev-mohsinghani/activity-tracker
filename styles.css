@@ -439,6 +439,22 @@ input[type="search"]::-webkit-search-cancel-button {
   color: #a1a1aa;
 }
 
+/* Manual time: a steady height, so picking a day never moves the day buttons */
+#manual-form {
+  height: min(calc(100% - 12px), 612px);
+}
+#manual-form > * {
+  flex-shrink: 0;
+}
+/* Cancel and Add stay in view when a day's list is long. */
+#manual-form > :last-child {
+  position: sticky;
+  bottom: -16px;
+  margin: auto 0 -16px;
+  padding: 10px 0 16px;
+  background: #18181b;
+}
+
 /* Manual time: the day */
 .manual-days {
   display: flex;
@@ -529,6 +545,10 @@ input[type="search"]::-webkit-search-cancel-button {
   padding: 7px 12px;
   border-top: 1px solid rgba(255, 255, 255, 0.04);
   font-size: 12px;
+}
+.manual-item-wait {
+  min-height: 39px; /* as tall as a row with its delete button */
+  color: #71717a;
 }
 .manual-item-when {
   flex: 0 0 auto;

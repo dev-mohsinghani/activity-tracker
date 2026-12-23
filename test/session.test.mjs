@@ -1251,6 +1251,29 @@ test("N: a past day that was tracked: only the difference counts", async () => {
   assert.match(app.text("manual-preview-text"), /already has 1h in that window, which this replaces, so Mon 21 Sept goes up by 2h/);
 });
 
+test("N: the first look at a day: no message comes and goes, and its list keeps its place", async () => {
+  const app = await begin(at(22, 9), { settings: { manualTimeAllowed: true } });
+  await app.click("stop-btn");
+  await app.click("manual-add-btn");
+  await pickDay(app, "2026-09-18");
+  await addManual(app, "13:00", "15:00");
+  await settle();
+  await app.click("manual-add-btn"); // opened again: nothing is known about past days
+  const first = (date) => dayButtons(app).find((b) => b.dataset.date === date).handlers.click(); // the portal hasn't answered yet
+  first("2026-09-17");
+  assert.equal(app.els["manual-unchecked"].hidden, true);
+  assert.equal(app.els["manual-entries"].hidden, true, "nothing was added to that day");
+  await settle();
+  assert.equal(app.els["manual-entries"].hidden, true);
+  first("2026-09-18");
+  assert.equal(app.els["manual-unchecked"].hidden, true);
+  assert.equal(app.els["manual-entries"].hidden, false, "room for the entry");
+  assert.deepEqual(manualRows(app).map((r) => r.textContent), ["…"]);
+  await settle();
+  assert.equal(manualRows(app).length, 1);
+  assert.notEqual(manualRows(app)[0].textContent, "…");
+});
+
 test("N: a past day without internet: still added, kept over a restart, sent later", async () => {
   let app = await begin(at(22, 9), { settings: { manualTimeAllowed: true } });
   await app.click("stop-btn");

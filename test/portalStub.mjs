@@ -65,7 +65,7 @@ export function createPortal() {
         const today = dayOf(nowMs);
         return { today, days: Array.from({ length: 21 }, (_, n) => dayOf(nowMs - n * 24 * H)).map((date) => {
           const d = portal.day(date);
-          return { date, ms: d.active + d.idle + d.manual };
+          return { date, ms: d.active + d.idle + d.manual, manual: d.manual };
         }) };
       }
       const entries = portal.day(day).manualEntries;

@@ -1107,6 +1107,7 @@ onAuthChange(async (user) => {
     sendFailed = "";
     unsent = { waiting: 0, pieces: [], pictures: 0, refused: [], adding: [], removing: [], manual: [] };
     manualHours.clear();
+    manualOn.clear();
     refusedRead = 0;
     setBanner("refused", null);
     forgetTickets();
@@ -2276,8 +2277,18 @@ function renderManualTime() {
   // The sheet's list: what was added to the chosen day.
   const date = manualDay || getPkDateString(new Date(now()));
   const entries = manualEntriesOn(date);
-  document.getElementById("manual-entries").hidden = entries.length === 0;
+  // While the portal is asked, a day with entries keeps a row for them, so
+  // nothing jumps when they arrive.
+  const waiting = !entries.length && manualOn.has(date) && manualPast.get(date)?.state === "asking";
+  document.getElementById("manual-entries").hidden = !entries.length && !waiting;
   document.getElementById("manual-entries-title").textContent = isToday(date) ? "Added today" : `Added on ${shortDay(date)}`;
+  if (waiting) {
+    const row = document.createElement("span");
+    row.className = "manual-item manual-item-wait";
+    row.textContent = "…";
+    manualList.replaceChildren(row);
+    return;
+  }
   manualList.replaceChildren(
     ...entries.map((entry) => {
       const item = document.createElement("span");
@@ -2323,6 +2334,7 @@ let manualDay = null; // "2026-12-18" while the window is open
 let manualPage = 0; // weeks back
 let manualDaysFor = null; // the day that was today when the buttons were drawn
 let manualOpening = 0;
+const manualOn = new Set(); // days with manual time, to keep room for their list
 const manualHours = new Map(); // date -> whole minutes, rounded down like the portal's pages
 // date -> { state: "asking" | "known" | "unknown", entries, tracked, atMs }
 const manualPast = new Map();
@@ -2355,11 +2367,15 @@ async function askPortalForDay(date) {
     return null;
   }
 }
+const noteManualOn = (date, ms) => (ms > 0 ? manualOn.add(date) : manualOn.delete(date));
 async function loadManualHours() {
   const opening = manualOpening;
   const answer = await askPortalForDay();
   if (!answer || opening !== manualOpening) return;
-  for (const d of answer.days) manualHours.set(d.date, Math.floor(d.ms / 60000));
+  for (const d of answer.days) {
+    manualHours.set(d.date, Math.floor(d.ms / 60000));
+    noteManualOn(d.date, d.manual);
+  }
   renderManualDays();
 }
 async function loadManualDay(date) {
@@ -2383,6 +2399,7 @@ function applyPastDays(result, today) {
   for (const [date, d] of Object.entries(result.days || {})) {
     if (date === today) continue;
     manualHours.set(date, Math.floor((d.active + (d.idle || 0) + (d.manual || 0)) / 60000));
+    noteManualOn(date, d.manual);
     const settled = unsent.manual.filter((m) => !waiting.has(m.id) && getPkDateString(new Date(m.s)) === date);
     if (settled.length && trackerWeek?.days.some((x) => x.date === date)) inThisWeek = true;
     const was = manualPast.get(date);
@@ -2414,8 +2431,8 @@ function renderManualDay() {
   if (!manualDay) return;
   const state = isToday(manualDay) ? "known" : manualPast.get(manualDay)?.state;
   const box = document.getElementById("manual-unchecked");
-  box.hidden = state === "known";
-  box.textContent = state === "asking" ? `Checking ${shortDay(manualDay)}…` : `Couldn't check ${shortDay(manualDay)}. You can still add time. Overlaps count once.`;
+  box.hidden = state !== "unknown";
+  box.textContent = `Couldn't check ${shortDay(manualDay)}. You can still add time. Overlaps count once.`;
   renderManualTime();
   updateManualPreview();
 }
