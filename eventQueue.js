@@ -208,7 +208,9 @@ class EventQueue {
     for (const { event: e } of items) if (span(e)) pieces.set(e.block?.id || e.entry.id, { s: e.block?.s ?? e.entry.s, e: e.block?.e ?? e.entry.e, manual: !!e.entry });
     return {
       waiting: items.length,
-      waitingManual: items.some((i) => i.event.type.startsWith("manual.")),
+      // Manual entries whose adding or removing the portal hasn't answered yet.
+      adding: items.filter((i) => i.event.type === "manual.added").map((i) => i.event.entry.id),
+      removing: items.filter((i) => i.event.type === "manual.removed").map((i) => i.event.entry.id),
       pieces: [...pieces.values()],
       refused: refused
         .filter((r) => span(r.event) >= MINUTE)

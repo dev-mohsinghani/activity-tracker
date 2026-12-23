@@ -1030,6 +1030,110 @@ test("N: added with or without internet; replaces tracked time; removed gives it
   assert.deepEqual(fb.portal.refused, []);
 });
 
+// What the window shows before, during and after the portal's answer.
+const manualRow = () => fb.created.filter((e) => e.className === "manual-item").at(-1);
+const addManual = async (app, from, to) => {
+  app.els["manual-from"].value = from;
+  app.els["manual-to"].value = to;
+  app.els["manual-note"].value = "call";
+  app.els["manual-for"].value = "note";
+  await app.els["manual-form"].handlers.submit({ preventDefault() {} });
+  await flush(40);
+};
+const deleteManual = async () => {
+  fb.created.filter((e) => e.className === "manual-item-delete").at(-1).handlers.click();
+  await flush(40);
+};
+const today = (app) => ["active", "idle", "manual"].map((what) => shown(app, what));
+
+const DELETES = [
+  ["running, over active time", [[3 * H, true]], ["10:00", "11:00"], true],
+  ["running, over idle time", [[1 * H, true], [1 * H, false], [1 * H, true]], ["10:00", "11:00"], true],
+  ["idle now, over active time", [[2 * H, true], [40 * MIN, false]], ["10:00", "11:00"], false],
+  ["idle now, over that idle time", [[2 * H, true], [40 * MIN, false]], ["11:00", "11:40"], false],
+  ["back from idle, over that idle time", [[2 * H, true], [40 * MIN, false], [30e3, true]], ["11:00", "11:40"], true],
+  ["on a break, over active and idle", [[1 * H, true], [1 * H, false], [1 * H, true]], ["09:30", "10:30"], true, "stop-btn"],
+];
+for (const [name, work, window, working, click] of DELETES) {
+  test(`N: adding and deleting change today once: ${name}`, async () => {
+    const app = await begin(at(22, 9), { settings: { manualTimeAllowed: true } });
+    for (const [ms, busy] of work) await advance(ms, { working: busy });
+    if (click) await app.click(click);
+    await settle();
+    const start = today(app);
+    const same = (a, b, what) => a.forEach((x, n) => near(x, b[n], 1, `${name}: ${what} (${a} vs ${b})`));
+
+    await addManual(app, ...window);
+    const added = today(app);
+    await settle();
+    same(added, today(app), "adding: right before the portal answers");
+    await advance(30e3, { working });
+
+    const before = today(app);
+    await deleteManual();
+    assert.equal(manualRow().children[1].textContent, "Removing…");
+    assert.equal(manualRow().children.length, 3, "no second delete");
+    assert.deepEqual(today(app), before, "nothing moves until the portal answers");
+    await settle();
+    same(today(app), start, "back to what was tracked");
+    assert.equal(shown(app, "manual"), 0);
+    assert.deepEqual(errors, []);
+  });
+}
+
+test("N: deleted without internet: stays as it was, also after a restart, until it's sent", async () => {
+  let app = await begin(at(22, 9), { settings: { manualTimeAllowed: true } });
+  await advance(3 * H, { working: true });
+  await app.click("stop-btn");
+  await addManual(app, "10:00", "11:00");
+  await settle();
+  assert.deepEqual(today(app), [120, 0, 60]);
+  fb.offline = true;
+  await deleteManual();
+  await settle();
+  assert.deepEqual(today(app), [120, 0, 60]);
+  assert.equal(manualRow().children[1].textContent, "Removes when you're online");
+
+  app = await launch(Date.now() + 5 * MIN);
+  await settle();
+  assert.deepEqual(today(app), [120, 0, 60]);
+  assert.equal(manualRow().children[1].textContent, "Removes when you're online");
+  await app.online();
+  await settle();
+  assert.deepEqual(today(app), [180, 0, 0]);
+});
+
+test("N: added and deleted without internet: goes at once", async () => {
+  const app = await begin(at(22, 9), { settings: { manualTimeAllowed: true } });
+  await advance(3 * H, { working: true });
+  await app.click("stop-btn");
+  await settle();
+  fb.offline = true;
+  await addManual(app, "10:00", "11:00");
+  assert.deepEqual(today(app), [120, 0, 60]);
+  await settle();
+  await deleteManual();
+  assert.deepEqual(today(app), [180, 0, 0]);
+  await app.online();
+  await settle();
+  assert.deepEqual(today(app), [180, 0, 0]);
+  assert.deepEqual(fb.portal.refused, []);
+});
+
+test("N: what the sheet says it adds leaves out active and idle time", async () => {
+  const app = await begin(at(22, 9), { settings: { manualTimeAllowed: true } });
+  await advance(1 * H, { working: true });
+  await advance(1 * H, { working: false });
+  await advance(1 * H, { working: true });
+  await app.click("manual-add-btn");
+  app.els["manual-from"].value = "08:30";
+  app.els["manual-to"].value = "11:00";
+  app.els["manual-note"].value = "call";
+  app.els["manual-for"].value = "note";
+  app.els["manual-from"].handlers.input();
+  assert.match(app.text("manual-preview-text"), /already has 2h in that window, which this replaces, so today goes up by 30m/);
+});
+
 test("N: turned off before it was sent: refused, taken out of today, shown", async () => {
   const app = await begin(at(22, 13), { settings: { manualTimeAllowed: true }, offline: true });
   app.els["manual-from"].value = "10:00";

@@ -108,7 +108,7 @@ async function checkClock() {
 // Everything goes to this computer first, then to the portal.
 const ALIVE_AFTER_MS = 10 * 60 * 1000;
 const RETRY_MS = [15e3, 30e3, 60e3, 2 * 60e3, 5 * 60e3];
-let unsent = { waiting: 0, pieces: [], pictures: 0, refused: [] };
+let unsent = { waiting: 0, pieces: [], pictures: 0, refused: [], adding: [], removing: [] };
 let sending = null;
 let sendAgain = false;
 let retries = 0;
@@ -172,6 +172,7 @@ function sendUnsent({ alive = null } = {}) {
         retryTimer = setTimeout(() => void sendUnsent({ alive: dueAlive() }), RETRY_MS[Math.min(retries++, RETRY_MS.length - 1)]);
       }
       renderSync();
+      if (unsent.removing.length) renderManualTime(); // "Removing…" or "when you're online"
       return result;
     });
   return sending;
@@ -210,8 +211,10 @@ async function sendOnce(alive) {
 function setUnsent(status) {
   if (!status) return;
   const before = unsent.refused.length;
+  const wasRemoving = unsent.removing;
   unsent = status;
   if (unsent.refused.length !== before) renderRefused();
+  if (wasRemoving.length || unsent.removing.length) renderManualTime();
   renderSync();
 }
 
@@ -222,7 +225,15 @@ function applyAnswer(result) {
   const day = result.days?.[today];
   if (day) {
     portalDay = { uid: currentUser.uid, date: today, active: day.active, idle: day.idle || 0, covered, atMs: Date.now() };
-    if (!result.unsent?.waitingManual) setManualEntries(today, day.manualEntries.map((m) => ({ id: m.id, start: m.s, end: m.e, note: m.note, t: m.t })));
+    // The portal's entries, plus those it hasn't answered yet. One being
+    // removed goes away here, together with the new totals.
+    const known = new Set(day.manualEntries.map((m) => m.id));
+    const removed = manualEntries.some((m) => !known.has(m.id) && unsent.removing.includes(m.id));
+    setManualEntries(today, [
+      ...day.manualEntries.map((m) => ({ id: m.id, start: m.s, end: m.e, note: m.note, t: m.t })),
+      ...manualEntries.filter((m) => !known.has(m.id) && result.unsent?.adding.includes(m.id)),
+    ]);
+    if (removed) showToast("Manual time removed");
   } else if (portalDay) portalDay.covered = covered;
   // An entry the portal refused doesn't count (its time shows as not sent).
   const gone = new Set((result.unsent?.refused || []).map((r) => r.entry).filter(Boolean));
@@ -230,6 +241,7 @@ function applyAnswer(result) {
   if (result.covered || day) void window.tracker.storeSet("portalDay", portalDay);
   setUnsent(result.unsent);
   renderTodayTotalTime();
+  if (!manualDialog.hidden) updateManualPreview();
 }
 
 window.addEventListener("online", () => {
@@ -555,6 +567,7 @@ $("notice-sheet").addEventListener("keydown", (e) => {
 const REFUSED_WHY = {
   too_old: "Older than 14 days",
   manual_off: "Manual time was turned off before this was sent",
+  manual_past: "Too far back for manual time",
   overlap: "Overlaps time already saved",
 };
 let refusedRead = 0;
@@ -1087,7 +1100,7 @@ onAuthChange(async (user) => {
     autoStartTried = "";
     lastLifeMs = 0;
     sendFailed = "";
-    unsent = { waiting: 0, pieces: [], pictures: 0, refused: [] };
+    unsent = { waiting: 0, pieces: [], pictures: 0, refused: [], adding: [], removing: [] };
     refusedRead = 0;
     setBanner("refused", null);
     forgetTickets();
@@ -1142,6 +1155,9 @@ async function restoreWork(uid) {
   refusedRead = read?.uid === uid ? read.count : 0;
   setUnsent(await window.tracker.queueStatus(uid));
   renderRefused();
+  // Today's entries, so they (and one still being removed) are there without internet.
+  const mineToday = await window.tracker.storeGet("manualToday");
+  if (mineToday?.uid === uid && mineToday.date === getPkDateString(new Date(now()))) setManualEntries(mineToday.date, mineToday.entries);
 }
 
 // ─── The day of the update ──────────────────────────────────────────────────
@@ -1266,7 +1282,7 @@ async function signOutNow() {
     await withTimeout(sendUnsent(), 5000, null);
   }
   try {
-    for (const key of ["selectedTicket", "linearTickets", "todayNotes", "trackerWeek", "portalDay", "lastWork"]) {
+    for (const key of ["selectedTicket", "linearTickets", "todayNotes", "trackerWeek", "portalDay", "manualToday", "lastWork"]) {
       await window.tracker.storeSet(key, null);
     }
     await logoutUser();
@@ -1520,9 +1536,9 @@ function renderTimer() {
 }
 
 // Today's manual entries as merged windows (overlaps count once), in ms.
-function manualWindows() {
+function manualWindows(entries = manualEntries) {
   return mergeWindows(
-    manualEntries.map((e) => ({ start: e.start.getTime(), end: e.end.getTime() })),
+    entries.map((e) => ({ start: e.start.getTime(), end: e.end.getTime() })),
   );
 }
 
@@ -1535,8 +1551,12 @@ function renderTodayTotalTime() {
   const from = Math.max(portalDay?.covered || 0, dayStart(at));
   const windows = manualWindows();
   const known = portalDay?.date === today ? portalDay : null;
-  const active = ((known?.active || 0) + work.activeBetween(from, at, at, windows)) / 60000;
-  const idle = ((known?.idle || 0) + work.idleBetween(from, at, at, windows)) / 60000;
+  // An entry the portal hasn't answered yet: its totals still have the time
+  // that entry replaces, so take out what this computer tracked there.
+  const answered = manualWindows(manualEntries.filter((m) => !unsent.adding.includes(m.id)));
+  const replaced = (between) => between(dayStart(at), from, at, answered) - between(dayStart(at), from, at, windows);
+  const active = (Math.max(0, (known?.active || 0) - replaced(work.activeBetween)) + work.activeBetween(from, at, at, windows)) / 60000;
+  const idle = (Math.max(0, (known?.idle || 0) - replaced(work.idleBetween)) + work.idleBetween(from, at, at, windows)) / 60000;
   // While it runs, whole minutes; after that, rounded like Weekly Hours. The
   // two always add up to the tracked time: the one growing now takes the rest,
   // so the other's number stands still.
@@ -2000,10 +2020,11 @@ function useWeekForToday(askedAt) {
   const today = trackerWeek.days.find((d) => d.today);
   if ((portalDay?.atMs || 0) >= askedAt) return;
   if (today && Number.isFinite(today.active)) {
-    const same = portalDay?.date === trackerWeek.today && Math.abs(portalDay.active / 60000 - today.active) < 1;
+    const near = (ms, min) => Math.abs(ms / 60000 - (min || 0)) < 1;
+    const same = portalDay?.date === trackerWeek.today && near(portalDay.active, today.active) && near(portalDay.idle, today.idle);
     if (!same) portalDay = { uid: currentUser.uid, date: trackerWeek.today, active: today.active * 60000, idle: (today.idle || 0) * 60000, covered: portalDay?.covered || 0, atMs: askedAt };
   }
-  if (Array.isArray(trackerWeek.todayManual) && !unsent.waitingManual) {
+  if (Array.isArray(trackerWeek.todayManual) && !unsent.adding.length && !unsent.removing.length) {
     setManualEntries(trackerWeek.today, trackerWeek.todayManual.map((m) => ({ id: m.id, start: Date.parse(m.start), end: Date.parse(m.end), note: m.note, t: m.t })));
   }
   renderTodayTotalTime();
@@ -2170,7 +2191,8 @@ function getPkDateString(date = new Date()) {
 // The last settings known are kept on this computer, so opening without
 // internet doesn't fall back to the defaults.
 async function startTrackerSettingsWatch(userId) {
-  stopTrackerSettingsWatch();
+  if (stopSettingsWatch) stopSettingsWatch();
+  stopSettingsWatch = null;
   const saved = await window.tracker.storeGet("trackerSettings");
   if (saved?.uid === userId) applyTrackerSettings({ ...TRACKER_SETTINGS_DEFAULTS, ...saved.settings });
   stopSettingsWatch = watchTrackerSettings(userId, (settings) => {
@@ -2215,6 +2237,10 @@ function setManualEntries(date, entries) {
   manualEntries = entries
     .map((m) => ({ ...m, start: new Date(m.start), end: new Date(m.end), minutes: Math.round((m.end - m.start) / 60000), note: m.note || "" }))
     .sort((a, b) => a.start - b.start);
+  if (currentUser) {
+    const kept = manualEntries.map((m) => ({ id: m.id, start: m.start.getTime(), end: m.end.getTime(), note: m.note, ...(m.t ? { t: m.t } : {}) }));
+    void window.tracker.storeSet("manualToday", { uid: currentUser.uid, date, entries: kept });
+  }
   renderManualTime();
 }
 
@@ -2242,13 +2268,20 @@ function renderManualTime() {
       const when = document.createElement("span");
       when.className = "manual-item-when";
       when.textContent = range;
+      const removing = unsent.removing.includes(entry.id);
       const note = document.createElement("span");
       note.className = "manual-item-note";
-      note.textContent = entry.note && entry.t ? entry.note : `Note · ${entry.note}`;
+      note.textContent = removing
+        ? sendFailed === "offline" || !navigator.onLine ? "Removes when you're online" : "Removing…"
+        : entry.note && entry.t ? entry.note : `Note · ${entry.note}`;
       note.title = entry.note;
       const dur = document.createElement("span");
       dur.className = "manual-item-dur";
       dur.textContent = hm(entry.minutes);
+      if (removing) {
+        item.append(when, note, dur);
+        return item;
+      }
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "manual-item-delete";
@@ -2271,10 +2304,10 @@ function todayAt(hhmm) {
   return date;
 }
 
-// Active time tracked on this computer today inside [s, e): manual time replaces it, so
-// nothing counts twice.
-function trackedActiveMsIn(s, e) {
-  return work ? work.activeBetween(s, e, now()) : 0;
+// Active and idle time tracked on this computer today inside [s, e): manual
+// time replaces both, so nothing counts twice.
+function trackedMsIn(s, e) {
+  return work ? work.activeBetween(s, e, now()) + work.idleBetween(s, e, now()) : 0;
 }
 
 // The "For" list: a note, then the open tickets (the design's order).
@@ -2301,10 +2334,10 @@ function manualCheck() {
   const len = Math.round((end - start) / 60000);
   if (len <= 0) return { error: '"To" has to be after "From".' };
   if (end.getTime() > Date.now()) return { error: `Manual time can't go past now (${t12(nowMin)}).` };
-  const clash = manualEntries.find((x) => start < x.end && x.start < end);
+  const clash = manualEntries.find((x) => start < x.end && x.start < end && !unsent.removing.includes(x.id));
   if (clash) return { error: `Overlaps time you already added (${t12(minOfDay(clash.start.getTime()))} – ${t12(minOfDay(clash.end.getTime()))}).` };
   if (manualFor.value === "note" && !manualNote.value.trim()) return { error: "Add a short note so your admin knows what it was." };
-  const overlap = Math.round(trackedActiveMsIn(start.getTime(), end.getTime()) / 60000);
+  const overlap = Math.round(trackedMsIn(start.getTime(), end.getTime()) / 60000);
   return { ok: true, start, end, len, overlap };
 }
 
@@ -2389,11 +2422,17 @@ async function removeManualEntry(entry) {
   const range = `${t12(minOfDay(entry.start.getTime()))} – ${t12(minOfDay(entry.end.getTime()))}`;
   if (!window.confirm(`Remove ${range}?`)) return;
   try {
+    // Never sent: the portal's totals don't have it, so it can go at once.
+    // Otherwise it stays, as "Removing…", until the portal answers with the
+    // time it had replaced (applyAnswer): then today changes once.
+    const neverSent = unsent.adding.includes(entry.id) && !sending;
     await queueManual("manual.removed", { id: entry.id, s: entry.start.getTime() });
-    setManualEntries(manualDate, manualEntries.filter((x) => x.id !== entry.id));
+    if (neverSent) {
+      setManualEntries(manualDate, manualEntries.filter((x) => x.id !== entry.id));
+      showToast("Manual time removed");
+    }
     renderTodayTotalTime();
     if (!manualDialog.hidden) updateManualPreview();
-    showToast("Manual time removed");
   } catch (err) {
     console.error("Failed to remove manual time:", err);
     showToast("Couldn't remove it. Try again.");
