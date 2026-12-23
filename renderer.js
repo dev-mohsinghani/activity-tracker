@@ -1713,6 +1713,9 @@ function normalizeCapturedScreens(captureResult) {
 
 // Online or not, the picture is saved on this computer first and then sent.
 async function captureAndSave() {
+  // On waking up this can run before the next tick: notice the sleep first, so
+  // nothing is captured while nobody is there.
+  tick();
   screenshotTimeout = null;
   if (!currentUser || !working() || paused() || work.state.away) return;
   const { uid } = currentUser;

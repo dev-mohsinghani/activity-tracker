@@ -882,6 +882,23 @@ test("E: none on a break or while nobody is there", async () => {
   assert.equal(fb.shots || 0, 0);
 });
 
+test("E: asleep when a screenshot was due: none is taken on waking up", async () => {
+  const { random } = Math;
+  Math.random = () => 0.02; // due 10 seconds or so after the computer sleeps
+  try {
+    const app = await begin(at(22, 9), { captureOk: true });
+    await advance(1 * MIN, { working: true });
+    sleep(at(22, 13));
+    await advance(1 * MIN, { working: false });
+    assert.equal(app.state().away, true);
+    assert.equal(fb.shots || 0, 0, "captured on waking up");
+    await advance(20 * MIN, { working: true });
+    assert.ok(fb.shots >= 1, "screenshots go on once they're back");
+  } finally {
+    Math.random = random;
+  }
+});
+
 // ─── M: the Linear ticket ("Working on") ────────────────────────────────────
 
 test("M: Start needs a ticket; the portal gets its details, this computer and the version", async () => {
