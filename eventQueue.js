@@ -211,6 +211,8 @@ class EventQueue {
       // Manual entries whose adding or removing the portal hasn't answered yet.
       adding: items.filter((i) => i.event.type === "manual.added").map((i) => i.event.entry.id),
       removing: items.filter((i) => i.event.type === "manual.removed").map((i) => i.event.entry.id),
+      // The same with their times, for the list of a day in the manual time window.
+      manual: items.filter((i) => i.event.type.startsWith("manual.")).map(({ event: e }) => ({ ...e.entry, removed: e.type === "manual.removed" })),
       pieces: [...pieces.values()],
       refused: refused
         .filter((r) => span(r.event) >= MINUTE)

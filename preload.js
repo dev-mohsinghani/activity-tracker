@@ -25,6 +25,8 @@ contextBridge.exposeInMainWorld("tracker", {
   getLinearTickets: (idToken) => ipcRenderer.invoke("linear-tickets", idToken),
   // This week's minutes and goals for the rings, from the portal.
   getTrackerWeek: (idToken) => ipcRenderer.invoke("tracker-week", idToken),
+  // Hours of the days manual time can be added to, or one of those days.
+  getTrackerDay: (idToken, date) => ipcRenderer.invoke("tracker-day", idToken, date),
   getAppVersion: () => ipcRenderer.invoke("app-version"),
   storeGet: (key) => ipcRenderer.invoke("store-get", key),
   storeSet: (key, value) => ipcRenderer.invoke("store-set", key, value),

@@ -17,6 +17,7 @@ export function createPortal() {
   const records = new Map(); // the real rules' day records
   const manual = new Map();
   let manualAllowed = true;
+  let manualDays = 7;
 
   // The short version: the newest of each block, and what's still open.
   const blocks = () => {
@@ -57,6 +58,20 @@ export function createPortal() {
     day: (day) => (real ? realDay(day) : shortDay(day)),
     blocks: () => (real ? [...records.values()].flatMap((r) => Object.values(r.blocks)).sort((a, b) => a.s - b.s) : blocks().done.sort((a, b) => a.s - b.s)),
     allowManual: (on) => (manualAllowed = on),
+    allowPastWeeks: (on) => (manualDays = on ? 21 : 7),
+    // Like GET /api/tracker/day.
+    dayAnswer(day, nowMs) {
+      if (!day) {
+        const today = dayOf(nowMs);
+        return { today, days: Array.from({ length: 21 }, (_, n) => dayOf(nowMs - n * 24 * H)).map((date) => {
+          const d = portal.day(date);
+          return { date, ms: d.active + d.idle + d.manual };
+        }) };
+      }
+      const entries = portal.day(day).manualEntries;
+      const tracked = portal.blocks().filter((b) => dayOf(b.s) === day).map((b) => ({ s: b.s, e: b.e }));
+      return { date: day, entries, tracked };
+    },
     take(batch, nowMs) {
       const answer = { now: nowMs, accepted: [], duplicates: [], refused: [], days: {} };
       const touched = new Set();
@@ -74,7 +89,7 @@ export function createPortal() {
           if (parsed.error) { refuse(parsed.error); continue; }
           const late = real.checkTimes(parsed.event, nowMs);
           if (late) { refuse(late); continue; }
-          const { results, days } = real.applyEvents([parsed.event], (d) => records.get(d) ?? real.emptyDay("u1", d), { nowMs, manualAllowed });
+          const { results, days } = real.applyEvents([parsed.event], (d) => records.get(d) ?? real.emptyDay("u1", d), { nowMs, manualAllowed, manualDays });
           if (!results[0].ok) { refuse(results[0].reason); continue; }
           for (const [d, rec] of days) {
             records.set(d, rec);
@@ -88,10 +103,11 @@ export function createPortal() {
           if (raw.type === "block.closed" && blocks().done.some((b) => b.id !== raw.block.id && Math.min(b.e, raw.block.e) - Math.max(b.s, raw.block.s) > 1000)) { refuse("overlap"); continue; }
           if (raw.type === "manual.added") {
             if (!manualAllowed) { refuse("manual_off"); continue; }
+            if (startOf(dayOf(raw.entry.s)) < startOf(dayOf(raw.at)) - (manualDays - 1) * 24 * H) { refuse("manual_past"); continue; }
             manual.set(raw.entry.id, raw.entry);
           }
           if (raw.type === "manual.removed") manual.delete(raw.entry.id);
-          for (const ms of ends) touched.add(dayOf(ms));
+          for (const ms of [...ends, raw.entry?.s].filter(Number.isFinite)) touched.add(dayOf(ms));
         }
         ids.add(raw.id);
         events.push(raw);

@@ -29,7 +29,7 @@ export function endOldSession(id, data) {
   fb().ended = { id, ...data };
   return Promise.resolve();
 }
-export const TRACKER_SETTINGS_DEFAULTS = Object.freeze({ manualTimeAllowed: false, screenshotIntervalMin: 10, idleThresholdMin: 15 });
+export const TRACKER_SETTINGS_DEFAULTS = Object.freeze({ manualTimeAllowed: false, manualPastWeeks: false, screenshotIntervalMin: 10, idleThresholdMin: 15 });
 export function watchTrackerSettings(userId, onChange) {
   fb().settingsCb = onChange;
   if (!fb().offline) onChange({ ...TRACKER_SETTINGS_DEFAULTS, ...(fb().settings || {}) });
@@ -92,10 +92,10 @@ let fb;
 function fakeElement(id) {
   const classes = new Set();
   return {
-    id, handlers: {}, style: {}, textContent: "", innerHTML: "", value: "", title: "", disabled: false, hidden: false, children: [],
+    id, handlers: {}, style: {}, dataset: {}, attrs: {}, textContent: "", innerHTML: "", value: "", title: "", disabled: false, hidden: false, children: [],
     classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)), contains: (c) => classes.has(c) },
     addEventListener(type, fn) { this.handlers[type] = fn; },
-    appendChild() {}, remove() {}, append(...x) { this.children.push(...x); }, replaceChildren(...x) { this.children = x; }, setAttribute() {},
+    appendChild() {}, remove() {}, append(...x) { this.children.push(...x); }, replaceChildren(...x) { this.children = x; }, setAttribute(name, v) { this.attrs[name] = v; },
     reset() {}, focus() {},
     querySelector() { return fakeElement(); }, closest() { return null; },
     // Enough of a canvas for a screenshot to be "encoded".
@@ -166,6 +166,12 @@ async function launch(atMs, { uid = "u1" } = {}) {
         return structuredClone({ ...r, unsent: status(who) });
       }),
       getTrackerWeek: async () => (fb.week ? { ok: true, week: fb.week } : { ok: false, code: "offline" }),
+      getTrackerDay: async (token, date) => {
+        assert.equal(token, `id-token-${uid}`);
+        (fb.dayCalls ||= []).push(date || "hours");
+        await fb.dayGate;
+        return fb.offline ? { ok: false, code: "offline" } : { ok: true, day: structuredClone(fb.portal.dayAnswer(date, realNow())) };
+      },
       takeScreenshot: async () => {
         fb.shots = (fb.shots || 0) + 1;
         if (!fb.captureOk) throw new Error("no screens in test");
@@ -1162,6 +1168,165 @@ test("N: turned off before it was sent: refused, taken out of today, shown", asy
   fb.portal.allowManual(false);
   await app.online();
   assert.equal(app.text("today-manual-time"), "0m");
+  assert.equal(app.text("banner-title"), "1h couldn't be sent");
+});
+
+// The day buttons, as "Fri 18 Sep, 7h 44m" with what's pressed and what's low.
+const dayButtons = (app) => app.els["manual-days"].children;
+const dayLabels = (app) => dayButtons(app).map((b) => b.attrs["aria-label"]);
+const pickedDay = (app) => dayButtons(app).find((b) => b.attrs["aria-pressed"] === "true")?.dataset.date;
+const pickDay = async (app, date) => {
+  const button = dayButtons(app).find((b) => b.dataset.date === date);
+  assert.ok(button, `${date} can be picked`);
+  button.handlers.click();
+  await settle();
+};
+const manualRows = (app) => app.els["manual-entries-list"]?.children || app.els["manual-list"].children;
+
+test("N: a past day: added, listed and removed; today doesn't move", async () => {
+  const app = await begin(at(22, 9), { settings: { manualTimeAllowed: true } }); // a Tuesday
+  await advance(2 * H, { working: true });
+  await app.click("stop-btn");
+  const before = today(app);
+  await app.click("manual-add-btn");
+  assert.deepEqual(fb.dayCalls, ["hours"]);
+  assert.deepEqual(dayLabels(app).map((l) => l.split(",")[0]), ["Wed 16 Sept", "Thu 17 Sept", "Fri 18 Sept", "Sat 19 Sept", "Sun 20 Sept", "Mon 21 Sept", "Today"]);
+  assert.equal(dayLabels(app).at(-1), "Today, 2h");
+  assert.equal(pickedDay(app), "2026-09-22");
+  // Forgotten working days stand out, weekends don't.
+  assert.deepEqual(dayButtons(app).map((b) => b.children[2].className === "low"), [true, true, true, false, false, true, false]);
+  assert.equal(app.els["manual-earlier"].disabled, true);
+
+  await pickDay(app, "2026-09-18");
+  assert.deepEqual(fb.dayCalls, ["hours", "2026-09-18"]);
+  assert.equal(app.els["manual-unchecked"].hidden, true);
+  app.els["manual-from"].value = "13:00";
+  app.els["manual-to"].value = "21:00"; // later than it is now: fine on a past day
+  app.els["manual-note"].value = "forgot the tracker";
+  app.els["manual-for"].value = "note";
+  app.els["manual-from"].handlers.input();
+  assert.match(app.text("manual-preview-text"), /^Adds 8h to Fri 18 Sept\./);
+  assert.equal(app.text("manual-save"), "Add 8h to Fri 18 Sept");
+  await app.els["manual-form"].handlers.submit({ preventDefault() {} });
+  await settle();
+  const [m] = sent("manual.added");
+  assert.deepEqual([m.entry.s, m.entry.e], [at(18, 13), at(18, 21)]);
+  assert.deepEqual(today(app), before);
+
+  await app.click("manual-add-btn");
+  assert.equal(dayLabels(app)[2], "Fri 18 Sept, 8h");
+  assert.equal(manualRows(app).length, 0, "today has none");
+  await pickDay(app, "2026-09-18");
+  assert.equal(app.text("manual-entries-title"), "Added on Fri 18 Sept");
+  assert.equal(manualRows(app).length, 1);
+  app.els["manual-from"].value = "20:00";
+  app.els["manual-to"].value = "22:00";
+  app.els["manual-note"].value = "x";
+  app.els["manual-from"].handlers.input();
+  assert.match(app.text("manual-preview-text"), /^Overlaps time you already added/);
+
+  await deleteManual();
+  assert.equal(manualRows(app)[0].children[1].textContent, "Removing…");
+  await settle();
+  assert.equal(manualRows(app).length, 0);
+  assert.equal(dayLabels(app)[2], "Fri 18 Sept, 0m");
+  assert.deepEqual(today(app), before);
+  assert.deepEqual(fb.portal.refused, []);
+  assert.deepEqual(errors, []);
+});
+
+test("N: a past day that was tracked: only the difference counts", async () => {
+  const app = await begin(at(21, 9), { settings: { manualTimeAllowed: true } });
+  await advance(2 * H, { working: true });
+  await app.click("stop-btn");
+  sleep(at(22, 9));
+  await advance(1 * MIN, { working: true });
+  await app.click("manual-add-btn");
+  await pickDay(app, "2026-09-21");
+  app.els["manual-from"].value = "10:00";
+  app.els["manual-to"].value = "13:00";
+  app.els["manual-note"].value = "call";
+  app.els["manual-for"].value = "note";
+  app.els["manual-from"].handlers.input();
+  assert.match(app.text("manual-preview-text"), /already has 1h in that window, which this replaces, so Mon 21 Sept goes up by 2h/);
+});
+
+test("N: a past day without internet: still added, kept over a restart, sent later", async () => {
+  let app = await begin(at(22, 9), { settings: { manualTimeAllowed: true } });
+  await app.click("stop-btn");
+  fb.offline = true;
+  await app.click("manual-add-btn");
+  assert.equal(dayLabels(app)[2], "Fri 18 Sept, hours unknown");
+  await pickDay(app, "2026-09-18");
+  assert.match(app.text("manual-unchecked"), /^Couldn't check Fri 18 Sept\. You can still add time/);
+  await addManual(app, "13:00", "15:00");
+  await settle();
+  assert.equal(shown(app, "manual"), 0);
+
+  app = await launch(Date.now() + 5 * MIN);
+  fb.settingsCb({ manualTimeAllowed: true, manualPastWeeks: false, screenshotIntervalMin: 10, idleThresholdMin: 15 });
+  await app.click("manual-add-btn");
+  await pickDay(app, "2026-09-18");
+  assert.equal(manualRows(app).length, 1, "waiting to be sent");
+  await app.online();
+  await settle();
+  assert.equal(app.els["manual-unchecked"].hidden, true);
+  assert.equal(manualRows(app).length, 1);
+  assert.equal(dayLabels(app)[2], "Fri 18 Sept, 2h");
+  assert.equal(mins(day(at(18, 13)).manual), 120);
+  assert.deepEqual(fb.portal.refused, []);
+});
+
+test("N: past weeks: two more weeks with the switch; turned off while open goes back to today", async () => {
+  const settings = { manualTimeAllowed: true, manualPastWeeks: true, screenshotIntervalMin: 10, idleThresholdMin: 15 };
+  const app = await begin(at(22, 9), { settings });
+  fb.portal.allowPastWeeks(true);
+  await app.click("stop-btn");
+  await app.click("manual-add-btn");
+  await app.click("manual-earlier");
+  await app.click("manual-earlier");
+  assert.equal(app.els["manual-earlier"].disabled, true);
+  assert.equal(app.text("manual-days-range"), "Wed 2 Sept – Tue 8 Sept");
+  await pickDay(app, "2026-09-02"); // the 21st day
+  await addManual(app, "10:00", "11:00");
+  await settle();
+  assert.equal(mins(day(at(2, 10)).manual), 60);
+  assert.deepEqual(fb.portal.refused, []);
+
+  await app.click("manual-add-btn");
+  await app.click("manual-earlier");
+  await pickDay(app, "2026-09-10");
+  fb.settingsCb({ ...settings, manualPastWeeks: false });
+  await settle();
+  assert.equal(pickedDay(app), "2026-09-22");
+  assert.equal(app.els["manual-earlier"].disabled, true);
+});
+
+test("N: midnight while the window is open: the days move on; a day now too far back isn't saved", async () => {
+  const app = await begin(at(21, 23, 50), { settings: { manualTimeAllowed: true } });
+  await app.click("stop-btn");
+  await app.click("manual-add-btn");
+  await pickDay(app, "2026-09-15");
+  mock.timers.setTime(at(22, 0, 1)); // the timer hasn't noticed yet
+  await addManual(app, "10:00", "11:00");
+  assert.equal(sent("manual.added").length, 0);
+  assert.match(app.text("manual-preview-text"), /Tue 15 Sept is too far back now/);
+  assert.equal(pickedDay(app), "2026-09-22");
+
+  await pickDay(app, "2026-09-21");
+  await advance(1 * MIN, { working: true });
+  assert.equal(pickedDay(app), "2026-09-21", "the chosen day stays");
+});
+
+test("N: a past day the portal refuses is shown as not sent, with why", async () => {
+  const app = await begin(at(22, 9), { settings: { manualTimeAllowed: true, manualPastWeeks: true } });
+  await app.click("stop-btn");
+  await app.click("manual-add-btn");
+  await app.click("manual-earlier");
+  await pickDay(app, "2026-09-10");
+  await addManual(app, "10:00", "11:00");
+  await settle();
+  assert.deepEqual(fb.portal.refused.map((r) => r.reason), ["manual_past"]);
   assert.equal(app.text("banner-title"), "1h couldn't be sent");
 });
 
