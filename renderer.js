@@ -1570,6 +1570,8 @@ function renderTodayTotalTime() {
 }
 
 const SCREENSHOT_BLOCK_MIN_OFFSET_MS = 1 * 60 * 1000;
+// Timers can fire a little late: the picture must still fall in its own block.
+const SCREENSHOT_BLOCK_END_MARGIN_MS = 10 * 1000;
 
 function startIdlePoll() {
   if (idlePollInterval) return;
@@ -1620,7 +1622,7 @@ function scheduleNextScreenshot() {
     nowElapsed < currentWindowStart ? currentBlock : currentBlock + 1;
   const targetBlockStart = targetBlock * blockMs;
   const minOffset = targetBlockStart + SCREENSHOT_BLOCK_MIN_OFFSET_MS;
-  const maxOffset = targetBlockStart + blockMs;
+  const maxOffset = targetBlockStart + blockMs - SCREENSHOT_BLOCK_END_MARGIN_MS;
 
   const randWindow = Math.max(1, maxOffset - minOffset);
   const targetElapsed = minOffset + Math.floor(Math.random() * randWindow);

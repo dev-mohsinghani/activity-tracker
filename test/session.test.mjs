@@ -848,6 +848,21 @@ test("E: each screenshot has its ticket, computer, and the 10 minutes it stands 
   assert.equal(new Set(fb.portal.events.map((e) => e.device)).size, 1);
 });
 
+test("E: a screenshot due at the very end of its 10 minutes still falls inside them", async () => {
+  const random = Math.random;
+  Math.random = () => 0.99999;
+  try {
+    const app = await begin(at(22, 9), { captureOk: true });
+    await advance(41 * MIN, { working: true });
+    await app.click("end-btn");
+    const shots = sent("screenshot.added").map((e) => e.shot);
+    assert.equal(shots.length, 4);
+    for (const s of shots) assert.ok(s.win.some((w) => s.at >= w.s && s.at <= w.e));
+  } finally {
+    Math.random = random;
+  }
+});
+
 test("E: the admin's screenshot interval, also when it changes while working", async () => {
   await begin(at(22, 9), { captureOk: true, settings: { screenshotIntervalMin: 5 } });
   await advance(30 * MIN, { working: true });
