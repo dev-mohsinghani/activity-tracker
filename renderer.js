@@ -529,15 +529,24 @@ if (window.tracker.onDiagnostic) {
   });
 }
 
-// ─── A sheet over the window: unsent time at sign-out, time not sent ───────
-function showSheet({ title, text, lines = [], after = "", buttons }) {
+// ─── A sheet over the window: unsent time at sign-out, time not sent, how
+//     auto-start works ───────────────────────────────────────────────────────
+let sheetClosed = null;
+function closeSheet() {
+  $("notice-sheet").hidden = true;
+  const done = sheetClosed;
+  sheetClosed = null;
+  done?.();
+}
+function showSheet({ title, text, lines = [], info = false, after = "", buttons, onClose = null }) {
+  sheetClosed = onClose;
   $("notice-title").textContent = title;
   $("notice-text").textContent = text;
   $("notice-lines").hidden = !lines.length;
   $("notice-lines").replaceChildren(
     ...lines.map(([what, why]) => {
       const row = document.createElement("div");
-      row.className = "notice-line";
+      row.className = info ? "notice-line info" : "notice-line";
       const left = document.createElement("b");
       left.textContent = what;
       const right = document.createElement("span");
@@ -554,7 +563,7 @@ function showSheet({ title, text, lines = [], after = "", buttons }) {
     if (b) {
       $(id).textContent = b.text;
       $(id).onclick = () => {
-        $("notice-sheet").hidden = true;
+        closeSheet();
         b.onClick?.();
       };
     }
@@ -562,10 +571,7 @@ function showSheet({ title, text, lines = [], after = "", buttons }) {
   $("notice-sheet").hidden = false;
   (buttons[1] ? $("notice-first") : $("notice-second")).focus();
 }
-$("notice-backdrop").addEventListener("click", () => ($("notice-sheet").hidden = true));
-$("notice-sheet").addEventListener("keydown", (e) => {
-  if (e.key === "Escape") $("notice-sheet").hidden = true;
-});
+$("notice-backdrop").addEventListener("click", closeSheet);
 
 // Time the portal refused. It stays on this computer. The line goes away once
 // it has been read; the header keeps saying "Not all sent".
@@ -1437,7 +1443,7 @@ function workDay(ms) {
   if (d.getHours() < DAY_STARTS_HOUR) d.setDate(d.getDate() - 1);
   return dayKey(d.getTime());
 }
-let autoStart = null; // { uid, since }: turned on that day, so from the next one
+let autoStart = null; // { uid, since, told }: turned on that day, so from the next one; told: has read the rules
 let lastWork = null; // { uid, day, ticket }: the last day with work, and on what
 // Ended this recently (just before midnight, say): the day isn't new yet.
 const REST_MS = 4 * 60 * 60 * 1000;
@@ -1448,6 +1454,8 @@ async function restoreAutoStart(uid) {
   autoStart = on?.uid === uid ? on : null;
   lastWork = last?.uid === uid ? last : null;
   renderAutoStart();
+  // On since before the 6 AM rule: they haven't read what it does.
+  if (autoStart && !autoStart.told) showAutoStartRules();
 }
 function renderAutoStart() {
   $("auto-start-btn").setAttribute("aria-checked", autoStartOn() ? "true" : "false");
@@ -1457,7 +1465,32 @@ $("auto-start-btn").addEventListener("click", () => {
   autoStart = autoStartOn() ? null : { uid: currentUser.uid, since: workDay(now()) };
   void window.tracker.storeSet("autoStart", autoStart);
   renderAutoStart();
+  if (autoStart) showAutoStartRules("auto-start-btn");
 });
+$("auto-start-how").addEventListener("click", () => showAutoStartRules("auto-start-how"));
+
+function showAutoStartRules(openedFrom) {
+  const fromTomorrow = autoStart?.since === workDay(now());
+  showSheet({
+    title: autoStartOn() ? "Auto-start is on" : "How auto-start works",
+    text: `${fromTomorrow ? "From your next" : "Each"} workday, tracking starts by itself.`,
+    info: true,
+    lines: [
+      ["When", "You first use your computer, from 6 AM"],
+      ["Ticket", "Your last one. You can change it"],
+      ["Skips", "Weekends, days off, holidays and leave"],
+      ["Not working?", "Press End. It won't start again that day"],
+    ],
+    buttons: [null, { text: "Got it" }],
+    onClose: () => {
+      if (autoStartOn() && !autoStart.told) {
+        autoStart = { ...autoStart, told: true };
+        void window.tracker.storeSet("autoStart", autoStart);
+      }
+      if (openedFrom) $(openedFrom).focus();
+    },
+  });
+}
 
 function rememberLastWork() {
   if (!working() || work.state.away || !selectedTicket) return;
@@ -1899,11 +1932,14 @@ function setAccountMenu(open) {
 $("account-btn").addEventListener("click", () => setAccountMenu($("account-menu").hidden));
 $("account-backdrop").addEventListener("click", () => setAccountMenu(false));
 $("account-menu").addEventListener("click", (e) => {
-  // The switch stays open, so the change is seen.
-  if (e.target.closest("button:not([role=menuitemcheckbox])")) setAccountMenu(false);
+  // Auto-start leaves it open, so the change is seen.
+  if (e.target.closest("button:not(#auto-start-btn, #auto-start-how)")) setAccountMenu(false);
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("account-menu").hidden) setAccountMenu(false);
+  if (e.key !== "Escape") return;
+  // The sheet lies over the menu, so it closes first.
+  if (!$("notice-sheet").hidden) closeSheet();
+  else if (!$("account-menu").hidden) setAccountMenu(false);
 });
 $("new-session-btn").addEventListener("click", () => startBtn.click());
 

@@ -673,6 +673,56 @@ test("S: the switch: works from the next day, is kept, is one person's, and sign
   assert.notEqual(fb.store.get("work")?.status, "running", "someone else isn't tracked by it");
 });
 
+// What the sheet says; "" when this launch hasn't shown one.
+const sheet = (app) => app.els["notice-title"]?.textContent || "";
+test("S: turning it on says what it does, also from the link; turning it off says nothing", async () => {
+  const app = await workedAndEnded();
+  await app.click("auto-start-how");
+  assert.equal(sheet(app), "How auto-start works");
+  assert.equal(app.text("notice-text"), "Each workday, tracking starts by itself.");
+  await app.click("notice-first");
+  assert.equal(fb.store.get("autoStart"), undefined, "reading isn't turning on");
+
+  await app.click("auto-start-btn");
+  assert.equal(sheet(app), "Auto-start is on");
+  assert.equal(app.text("notice-text"), "From your next workday, tracking starts by itself.");
+  assert.equal(app.els["notice-sheet"].hidden, false);
+  assert.deepEqual(app.els["notice-lines"].children.map((row) => row.children.map((c) => c.textContent)), [
+    ["When", "You first use your computer, from 6 AM"],
+    ["Ticket", "Your last one. You can change it"],
+    ["Skips", "Weekends, days off, holidays and leave"],
+    ["Not working?", "Press End. It won't start again that day"],
+  ]);
+  assert.equal(app.els["notice-second"].hidden, true, "one button");
+  await app.click("notice-first");
+  assert.equal(app.els["notice-sheet"].hidden, true);
+
+  await app.click("auto-start-btn");
+  assert.equal(app.els["notice-sheet"].hidden, true, "turned off");
+  assert.equal(fb.store.get("autoStart"), undefined);
+});
+
+test("S: already on before the update: the rules show until read, then never again; off: never", async () => {
+  await begin(at(15, 9), autoStartOn());
+  let app = await openOn(at(15, 12));
+  assert.equal(sheet(app), "Auto-start is on", "closed unread, so it's shown again");
+  assert.equal(app.text("notice-text"), "Each workday, tracking starts by itself.");
+  await app.click("notice-backdrop");
+  app = await openOn(at(16, 9));
+  assert.equal(sheet(app), "");
+  assert.equal(app.state().status, "running", "and it still starts the day");
+  assert.equal(fb.store.get("autoStart").since, key(at(1, 9)));
+
+  assert.equal(sheet(await begin(at(15, 9))), "");
+});
+
+test("S: read when it was turned on: not shown at the next launch", async () => {
+  const app = await workedAndEnded();
+  await app.click("auto-start-btn");
+  await app.click("notice-first");
+  assert.equal(sheet(await openOn(at(16, 9))), "");
+});
+
 test("B: Quit from the menu ends the work and sends it; closing the window says it goes on, once", async () => {
   const app = await begin(at(15, 9));
   await advance(1 * H, { working: true });
