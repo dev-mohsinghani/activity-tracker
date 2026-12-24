@@ -174,6 +174,16 @@ test("manual time and ticket details don't count as a sign that the timer runs",
   assert.equal((await q.send("u1", portal().post)).life, 0);
 });
 
+test("the status lists waiting manual time with its times, also what's being removed", () => {
+  const dir = tmp();
+  const entry = { id: "x", s: 0, e: MIN, note: "call" };
+  new EventQueue(dir).add("u1", [
+    { event: { id: "m1", type: "manual.added", at: 9 * MIN, device: "pc", entry } },
+    { event: { id: "m2", type: "manual.removed", at: 9 * MIN, device: "pc", entry: { id: "y", s: 0 } } },
+  ]);
+  assert.deepEqual(new EventQueue(dir).status("u1").manual, [{ ...entry, removed: false }, { id: "y", s: 0, removed: true }]);
+});
+
 test("a damaged file is kept aside, and work goes on", () => {
   const dir = tmp();
   const q = new EventQueue(dir);
