@@ -73,6 +73,7 @@ export async function endOldSession(sessionId, data) {
 
 export const TRACKER_SETTINGS_DEFAULTS = Object.freeze({
   manualTimeAllowed: false,
+  manualPastWeeks: false,
   screenshotIntervalMin: 10,
   idleThresholdMin: 15,
 });
@@ -84,6 +85,7 @@ export function normalizeTrackerSettings(raw) {
   const idle = Number(raw?.idleThresholdMin);
   return {
     manualTimeAllowed: raw?.manualTimeAllowed === true,
+    manualPastWeeks: raw?.manualPastWeeks === true,
     screenshotIntervalMin: SCREENSHOT_INTERVAL_OPTIONS.includes(shot)
       ? shot
       : TRACKER_SETTINGS_DEFAULTS.screenshotIntervalMin,

@@ -52,11 +52,28 @@ export function split({ min = 0, idle = 0, manual = 0 }) {
     { name: "Manual", min: m, color: COLORS.manual },
   ];
 }
-const spoken = (parts) => parts.map((p) => `${p.name.toLowerCase()} ${hm(p.min)}`).join(", ");
+// Each part's share of the time worked, always 100% together: the parts that
+// lost most by rounding down get what's left.
+export function shares(parts) {
+  const total = parts.reduce((n, p) => n + p.min, 0);
+  if (!total) return [];
+  const exact = parts.map((p) => (p.min / total) * 100);
+  const whole = exact.map(Math.floor);
+  const left = 100 - whole.reduce((n, x) => n + x, 0);
+  exact
+    .map((x, n) => [x - whole[n], n])
+    .sort((a, b) => b[0] - a[0])
+    .slice(0, left)
+    .forEach(([, n]) => whole[n]++);
+  return parts.map((p, n) => ({ ...p, share: p.min && !whole[n] ? "<1%" : `${whole[n]}%` }));
+}
+// "6h 20m of 8h · 79%"; only the hours without a goal.
+const ofGoal = (min, goal) => `${hm(min)}${goal ? ` of ${hm(goal)} · ${Math.floor((min / goal) * 100)}%` : ""}`;
+const spoken = (parts) => parts.map((p) => `${p.name.toLowerCase()} ${hm(p.min)} ${p.share}`).join(", ");
 
 function ring(label, time, target, opts) {
   const worked = time.min;
-  const parts = split(time);
+  const parts = shares(split(time));
   const p = target ? worked / target : 0;
   const met = target > 0 && worked >= target;
   // Over the goal (or without one) the ring is full, shared by the three.
@@ -78,7 +95,7 @@ function ring(label, time, target, opts) {
     met,
     arcs,
     parts,
-    tip: `${label} ${hm(worked)}${target ? ` of ${hm(target)}` : ""}`,
+    tip: ofGoal(worked, target),
     cardBorder: met ? "rgba(52,211,153,0.35)" : "rgba(255,255,255,0.06)",
     hasTick: Boolean(opts.tick) && !met && opts.tick < target,
     tickDeg: opts.tick ? ((opts.tick / target) * 360).toFixed(1) : "0",
@@ -93,7 +110,7 @@ function ring(label, time, target, opts) {
     r.sub = `${hm(target - worked)} to go`;
     r.subColor = opts.behind ? "#fbbf24" : "#d4d4d8";
   }
-  r.aria = `${label}: ${hm(worked)}${target ? ` of ${hm(target)}. ${r.sub}` : ""}. ${spoken(parts)}`;
+  r.aria = [`${label}: ${r.tip}`, target ? r.sub : "", spoken(parts)].filter(Boolean).join(". ");
   return r;
 }
 
@@ -153,7 +170,7 @@ export function targets(days, { state, nowMin, weekendDay = null, noGoal = false
   // A day without a goal (off, holiday, leave) is drawn against a usual one.
   const usual = Math.max(...days.map((d) => d.tgt), 0) || 480;
   const week = days.map((d) => {
-    const parts = split(d);
+    const parts = shares(split(d));
     const base = Math.max(d.tgt || usual, d.min);
     const worked = !d.future && d.min > 0;
     const quiet = d.future || (d.off && !worked);
@@ -163,13 +180,13 @@ export function targets(days, { state, nowMin, weekendDay = null, noGoal = false
         : d.tgt
           ? `Goal ${hm(d.tgt)}`
           : "No goal"
-      : `${hm(d.min)}${d.tgt ? ` of ${hm(d.tgt)}` : ""}`;
+      : ofGoal(d.min, d.tgt);
     return {
       label: d.label,
       value: worked ? hmShort(d.min) : d.off ? "Off" : d.future ? (noGoal ? "—" : hm(d.tgt)) : "—",
       fills: worked ? parts.filter((p) => p.min > 0).map((p) => ({ color: p.color, height: `${((p.min / base) * 100).toFixed(1)}%` })) : [],
       parts: worked ? parts : [],
-      tip: `${d.label} ${what}`,
+      tip: what,
       aria: `${d.label}: ${what}${worked ? `. ${spoken(parts)}` : ""}`,
       track: quiet && d.off ? "transparent" : "#27272a",
       bg: d.today ? "rgba(0,165,106,0.08)" : "transparent",

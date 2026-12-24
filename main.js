@@ -1123,6 +1123,28 @@ ipcMain.handle("tracker-week", async (_e, idToken) => {
   }
 });
 
+// For the manual time window (portal GET /api/tracker/day): each day's hours,
+// or with a date that day's manual entries and tracked time. Answers
+// { ok: true, day } or { ok: false, code, message }.
+ipcMain.handle("tracker-day", async (_e, idToken, date) => {
+  if (typeof idToken !== "string" || !idToken) {
+    return { ok: false, code: "signed_out", message: "Not signed in" };
+  }
+  try {
+    const query = date ? `?date=${encodeURIComponent(date)}` : "";
+    const res = await fetch(`${PORTAL_URL}/api/tracker/day${query}`, {
+      headers: { authorization: `Bearer ${idToken}`, accept: "application/json" },
+      signal: AbortSignal.timeout(20000),
+    });
+    const body = await res.json().catch(() => null);
+    if (res.ok && Array.isArray(date ? body?.entries : body?.days)) return { ok: true, day: body };
+    return { ok: false, status: res.status, code: res.status === 401 ? "signed_out" : "error", message: body?.message || `HTTP ${res.status}` };
+  } catch (error) {
+    await logError("tracker-day", error);
+    return { ok: false, code: "offline", message: error?.message || "Network error" };
+  }
+});
+
 ipcMain.handle("app-version", () => app.getVersion());
 
 ipcMain.handle("store-get", (_e, key) => store.get(key) ?? null);

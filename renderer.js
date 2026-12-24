@@ -108,7 +108,7 @@ async function checkClock() {
 // Everything goes to this computer first, then to the portal.
 const ALIVE_AFTER_MS = 10 * 60 * 1000;
 const RETRY_MS = [15e3, 30e3, 60e3, 2 * 60e3, 5 * 60e3];
-let unsent = { waiting: 0, pieces: [], pictures: 0, refused: [] };
+let unsent = { waiting: 0, pieces: [], pictures: 0, refused: [], adding: [], removing: [], manual: [] };
 let sending = null;
 let sendAgain = false;
 let retries = 0;
@@ -172,6 +172,7 @@ function sendUnsent({ alive = null } = {}) {
         retryTimer = setTimeout(() => void sendUnsent({ alive: dueAlive() }), RETRY_MS[Math.min(retries++, RETRY_MS.length - 1)]);
       }
       renderSync();
+      if (unsent.removing.length) renderManualTime(); // "Removing…" or "when you're online"
       return result;
     });
   return sending;
@@ -210,8 +211,10 @@ async function sendOnce(alive) {
 function setUnsent(status) {
   if (!status) return;
   const before = unsent.refused.length;
+  const wasRemoving = unsent.removing;
   unsent = status;
   if (unsent.refused.length !== before) renderRefused();
+  if (wasRemoving.length || unsent.removing.length) renderManualTime();
   renderSync();
 }
 
@@ -222,18 +225,32 @@ function applyAnswer(result) {
   const day = result.days?.[today];
   if (day) {
     portalDay = { uid: currentUser.uid, date: today, active: day.active, idle: day.idle || 0, covered, atMs: Date.now() };
-    if (!result.unsent?.waitingManual) setManualEntries(today, day.manualEntries.map((m) => ({ id: m.id, start: m.s, end: m.e, note: m.note, t: m.t })));
+    // The portal's entries, plus those it hasn't answered yet. One being
+    // removed goes away here, together with the new totals.
+    const known = new Set(day.manualEntries.map((m) => m.id));
+    const removed = manualEntries.some((m) => !known.has(m.id) && unsent.removing.includes(m.id));
+    setManualEntries(today, [
+      ...day.manualEntries.map((m) => ({ id: m.id, start: m.s, end: m.e, note: m.note, t: m.t })),
+      ...manualEntries.filter((m) => !known.has(m.id) && result.unsent?.adding.includes(m.id)),
+    ]);
+    if (removed) showToast("Manual time removed");
   } else if (portalDay) portalDay.covered = covered;
+  applyPastDays(result, today);
   // An entry the portal refused doesn't count (its time shows as not sent).
   const gone = new Set((result.unsent?.refused || []).map((r) => r.entry).filter(Boolean));
   if (manualEntries.some((m) => gone.has(m.id))) setManualEntries(manualDate, manualEntries.filter((m) => !gone.has(m.id)));
   if (result.covered || day) void window.tracker.storeSet("portalDay", portalDay);
   setUnsent(result.unsent);
   renderTodayTotalTime();
+  renderManualDay();
 }
 
 window.addEventListener("online", () => {
   retries = 0;
+  if (manualDay) {
+    void loadManualHours();
+    if (manualPast.get(manualDay)?.state === "unknown") void loadManualDay(manualDay);
+  }
   void sendUnsent();
 });
 
@@ -512,15 +529,24 @@ if (window.tracker.onDiagnostic) {
   });
 }
 
-// ─── A sheet over the window: unsent time at sign-out, time not sent ───────
-function showSheet({ title, text, lines = [], after = "", buttons }) {
+// ─── A sheet over the window: unsent time at sign-out, time not sent, how
+//     auto-start works ───────────────────────────────────────────────────────
+let sheetClosed = null;
+function closeSheet() {
+  $("notice-sheet").hidden = true;
+  const done = sheetClosed;
+  sheetClosed = null;
+  done?.();
+}
+function showSheet({ title, text, lines = [], info = false, after = "", buttons, onClose = null }) {
+  sheetClosed = onClose;
   $("notice-title").textContent = title;
   $("notice-text").textContent = text;
   $("notice-lines").hidden = !lines.length;
   $("notice-lines").replaceChildren(
     ...lines.map(([what, why]) => {
       const row = document.createElement("div");
-      row.className = "notice-line";
+      row.className = info ? "notice-line info" : "notice-line";
       const left = document.createElement("b");
       left.textContent = what;
       const right = document.createElement("span");
@@ -537,7 +563,7 @@ function showSheet({ title, text, lines = [], after = "", buttons }) {
     if (b) {
       $(id).textContent = b.text;
       $(id).onclick = () => {
-        $("notice-sheet").hidden = true;
+        closeSheet();
         b.onClick?.();
       };
     }
@@ -545,16 +571,14 @@ function showSheet({ title, text, lines = [], after = "", buttons }) {
   $("notice-sheet").hidden = false;
   (buttons[1] ? $("notice-first") : $("notice-second")).focus();
 }
-$("notice-backdrop").addEventListener("click", () => ($("notice-sheet").hidden = true));
-$("notice-sheet").addEventListener("keydown", (e) => {
-  if (e.key === "Escape") $("notice-sheet").hidden = true;
-});
+$("notice-backdrop").addEventListener("click", closeSheet);
 
 // Time the portal refused. It stays on this computer. The line goes away once
 // it has been read; the header keeps saying "Not all sent".
 const REFUSED_WHY = {
   too_old: "Older than 14 days",
   manual_off: "Manual time was turned off before this was sent",
+  manual_past: "Too far back for manual time",
   overlap: "Overlaps time already saved",
 };
 let refusedRead = 0;
@@ -1087,7 +1111,9 @@ onAuthChange(async (user) => {
     autoStartTried = "";
     lastLifeMs = 0;
     sendFailed = "";
-    unsent = { waiting: 0, pieces: [], pictures: 0, refused: [] };
+    unsent = { waiting: 0, pieces: [], pictures: 0, refused: [], adding: [], removing: [], manual: [] };
+    manualHours.clear();
+    manualOn.clear();
     refusedRead = 0;
     setBanner("refused", null);
     forgetTickets();
@@ -1142,6 +1168,9 @@ async function restoreWork(uid) {
   refusedRead = read?.uid === uid ? read.count : 0;
   setUnsent(await window.tracker.queueStatus(uid));
   renderRefused();
+  // Today's entries, so they (and one still being removed) are there without internet.
+  const mineToday = await window.tracker.storeGet("manualToday");
+  if (mineToday?.uid === uid && mineToday.date === getPkDateString(new Date(now()))) setManualEntries(mineToday.date, mineToday.entries);
 }
 
 // ─── The day of the update ──────────────────────────────────────────────────
@@ -1266,7 +1295,7 @@ async function signOutNow() {
     await withTimeout(sendUnsent(), 5000, null);
   }
   try {
-    for (const key of ["selectedTicket", "linearTickets", "todayNotes", "trackerWeek", "portalDay", "lastWork"]) {
+    for (const key of ["selectedTicket", "linearTickets", "todayNotes", "trackerWeek", "portalDay", "manualToday", "lastWork"]) {
       await window.tracker.storeSet(key, null);
     }
     await logoutUser();
@@ -1358,8 +1387,8 @@ async function personIsHere() {
 }
 
 // Work that stopped by itself (sleep, a shutdown, a crash, an update) goes on
-// at the next input. On a new day only with auto-start on, on a working day;
-// otherwise the day waits for Start.
+// at the next input. On a new day only with auto-start on, on a working day
+// from 6 AM; otherwise the day waits for Start.
 let askingForDay = false;
 async function checkPresence({ here = false } = {}) {
   if (!work?.state.away || restoring || askingForDay) return;
@@ -1367,6 +1396,7 @@ async function checkPresence({ here = false } = {}) {
   const newDay = log.awaySinceEarlierDay(now());
   if (newDay && !autoStartOn()) return waitForStart();
   if (!here && !(await personIsHere())) return;
+  if (newDay && beforeDayStarts()) return waitForStart();
   if (newDay) {
     askingForDay = true;
     const goesOn = await isWorkday().finally(() => (askingForDay = false));
@@ -1403,7 +1433,17 @@ function sayStarted() {
 // ─── Auto-start (the switch in the account menu) ────────────────────────────
 // Off until someone turns it on, on this computer, for themselves. On: each
 // working day starts on their last ticket at the first input, also after End.
-let autoStart = null; // { uid, since }: turned on that day, so from the next one
+// Never before 6 AM: someone at the computer at night isn't starting their day.
+const DAY_STARTS_HOUR = 6;
+const beforeDayStarts = () => new Date(now()).getHours() < DAY_STARTS_HOUR;
+// Work until 1 AM belongs to the evening before, or the morning wouldn't start.
+// For auto-start only: hours stay on their own calendar day.
+function workDay(ms) {
+  const d = new Date(ms);
+  if (d.getHours() < DAY_STARTS_HOUR) d.setDate(d.getDate() - 1);
+  return dayKey(d.getTime());
+}
+let autoStart = null; // { uid, since, told }: turned on that day, so from the next one; told: has read the rules
 let lastWork = null; // { uid, day, ticket }: the last day with work, and on what
 // Ended this recently (just before midnight, say): the day isn't new yet.
 const REST_MS = 4 * 60 * 60 * 1000;
@@ -1414,20 +1454,47 @@ async function restoreAutoStart(uid) {
   autoStart = on?.uid === uid ? on : null;
   lastWork = last?.uid === uid ? last : null;
   renderAutoStart();
+  // On since before the 6 AM rule: they haven't read what it does.
+  if (autoStart && !autoStart.told) showAutoStartRules();
 }
 function renderAutoStart() {
   $("auto-start-btn").setAttribute("aria-checked", autoStartOn() ? "true" : "false");
 }
 $("auto-start-btn").addEventListener("click", () => {
   if (!currentUser) return;
-  autoStart = autoStartOn() ? null : { uid: currentUser.uid, since: dayKey(now()) };
+  autoStart = autoStartOn() ? null : { uid: currentUser.uid, since: workDay(now()) };
   void window.tracker.storeSet("autoStart", autoStart);
   renderAutoStart();
+  if (autoStart) showAutoStartRules("auto-start-btn");
 });
+$("auto-start-how").addEventListener("click", () => showAutoStartRules("auto-start-how"));
+
+function showAutoStartRules(openedFrom) {
+  const fromTomorrow = autoStart?.since === workDay(now());
+  showSheet({
+    title: autoStartOn() ? "Auto-start is on" : "How auto-start works",
+    text: `${fromTomorrow ? "From your next" : "Each"} workday, tracking starts by itself.`,
+    info: true,
+    lines: [
+      ["When", "You first use your computer, from 6 AM"],
+      ["Ticket", "Your last one. You can change it"],
+      ["Skips", "Weekends, days off, holidays and leave"],
+      ["Not working?", "Press End. It won't start again that day"],
+    ],
+    buttons: [null, { text: "Got it" }],
+    onClose: () => {
+      if (autoStartOn() && !autoStart.told) {
+        autoStart = { ...autoStart, told: true };
+        void window.tracker.storeSet("autoStart", autoStart);
+      }
+      if (openedFrom) $(openedFrom).focus();
+    },
+  });
+}
 
 function rememberLastWork() {
   if (!working() || work.state.away || !selectedTicket) return;
-  const day = dayKey(now());
+  const day = workDay(now());
   if (lastWork?.uid === currentUser.uid && lastWork.day === day && lastWork.ticket.id === selectedTicket.id) return;
   lastWork = { uid: currentUser.uid, day, ticket: { ...selectedTicket } };
   void window.tracker.storeSet("lastWork", lastWork);
@@ -1451,8 +1518,9 @@ async function isWorkday() {
 let autoStartTried = ""; // the day it was tried: a missing permission isn't asked for again and again
 async function startNewDay() {
   if (!work || working() || restoring || askingForDay || startBtn.disabled || noteDraft || !autoStartOn() || !lastWork) return;
+  if (beforeDayStarts()) return;
   const log = work;
-  const today = dayKey(now());
+  const today = workDay(now());
   if (autoStartTried === today || autoStart.since === today || lastWork.day === today) return;
   if (now() - (log.state.endedAt || 0) < REST_MS || !(await personIsHere())) return;
   if (askingForDay) return;
@@ -1520,9 +1588,9 @@ function renderTimer() {
 }
 
 // Today's manual entries as merged windows (overlaps count once), in ms.
-function manualWindows() {
+function manualWindows(entries = manualEntries) {
   return mergeWindows(
-    manualEntries.map((e) => ({ start: e.start.getTime(), end: e.end.getTime() })),
+    entries.map((e) => ({ start: e.start.getTime(), end: e.end.getTime() })),
   );
 }
 
@@ -1535,8 +1603,12 @@ function renderTodayTotalTime() {
   const from = Math.max(portalDay?.covered || 0, dayStart(at));
   const windows = manualWindows();
   const known = portalDay?.date === today ? portalDay : null;
-  const active = ((known?.active || 0) + work.activeBetween(from, at, at, windows)) / 60000;
-  const idle = ((known?.idle || 0) + work.idleBetween(from, at, at, windows)) / 60000;
+  // An entry the portal hasn't answered yet: its totals still have the time
+  // that entry replaces, so take out what this computer tracked there.
+  const answered = manualWindows(manualEntries.filter((m) => !unsent.adding.includes(m.id)));
+  const replaced = (between) => between(dayStart(at), from, at, answered) - between(dayStart(at), from, at, windows);
+  const active = (Math.max(0, (known?.active || 0) - replaced(work.activeBetween)) + work.activeBetween(from, at, at, windows)) / 60000;
+  const idle = (Math.max(0, (known?.idle || 0) - replaced(work.idleBetween)) + work.idleBetween(from, at, at, windows)) / 60000;
   // While it runs, whole minutes; after that, rounded like Weekly Hours. The
   // two always add up to the tracked time: the one growing now takes the rest,
   // so the other's number stands still.
@@ -1550,6 +1622,8 @@ function renderTodayTotalTime() {
 }
 
 const SCREENSHOT_BLOCK_MIN_OFFSET_MS = 1 * 60 * 1000;
+// Timers can fire a little late: the picture must still fall in its own block.
+const SCREENSHOT_BLOCK_END_MARGIN_MS = 10 * 1000;
 
 function startIdlePoll() {
   if (idlePollInterval) return;
@@ -1600,7 +1674,7 @@ function scheduleNextScreenshot() {
     nowElapsed < currentWindowStart ? currentBlock : currentBlock + 1;
   const targetBlockStart = targetBlock * blockMs;
   const minOffset = targetBlockStart + SCREENSHOT_BLOCK_MIN_OFFSET_MS;
-  const maxOffset = targetBlockStart + blockMs;
+  const maxOffset = targetBlockStart + blockMs - SCREENSHOT_BLOCK_END_MARGIN_MS;
 
   const randWindow = Math.max(1, maxOffset - minOffset);
   const targetElapsed = minOffset + Math.floor(Math.random() * randWindow);
@@ -1713,6 +1787,9 @@ function normalizeCapturedScreens(captureResult) {
 
 // Online or not, the picture is saved on this computer first and then sent.
 async function captureAndSave() {
+  // On waking up this can run before the next tick: notice the sleep first, so
+  // nothing is captured while nobody is there.
+  tick();
   screenshotTimeout = null;
   if (!currentUser || !working() || paused() || work.state.away) return;
   const { uid } = currentUser;
@@ -1855,11 +1932,14 @@ function setAccountMenu(open) {
 $("account-btn").addEventListener("click", () => setAccountMenu($("account-menu").hidden));
 $("account-backdrop").addEventListener("click", () => setAccountMenu(false));
 $("account-menu").addEventListener("click", (e) => {
-  // The switch stays open, so the change is seen.
-  if (e.target.closest("button:not([role=menuitemcheckbox])")) setAccountMenu(false);
+  // Auto-start leaves it open, so the change is seen.
+  if (e.target.closest("button:not(#auto-start-btn, #auto-start-how)")) setAccountMenu(false);
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("account-menu").hidden) setAccountMenu(false);
+  if (e.key !== "Escape") return;
+  // The sheet lies over the menu, so it closes first.
+  if (!$("notice-sheet").hidden) closeSheet();
+  else if (!$("account-menu").hidden) setAccountMenu(false);
 });
 $("new-session-btn").addEventListener("click", () => startBtn.click());
 
@@ -1997,10 +2077,11 @@ function useWeekForToday(askedAt) {
   const today = trackerWeek.days.find((d) => d.today);
   if ((portalDay?.atMs || 0) >= askedAt) return;
   if (today && Number.isFinite(today.active)) {
-    const same = portalDay?.date === trackerWeek.today && Math.abs(portalDay.active / 60000 - today.active) < 1;
+    const near = (ms, min) => Math.abs(ms / 60000 - (min || 0)) < 1;
+    const same = portalDay?.date === trackerWeek.today && near(portalDay.active, today.active) && near(portalDay.idle, today.idle);
     if (!same) portalDay = { uid: currentUser.uid, date: trackerWeek.today, active: today.active * 60000, idle: (today.idle || 0) * 60000, covered: portalDay?.covered || 0, atMs: askedAt };
   }
-  if (Array.isArray(trackerWeek.todayManual) && !unsent.waitingManual) {
+  if (Array.isArray(trackerWeek.todayManual) && !unsent.adding.length && !unsent.removing.length) {
     setManualEntries(trackerWeek.today, trackerWeek.todayManual.map((m) => ({ id: m.id, start: Date.parse(m.start), end: Date.parse(m.end), note: m.note, t: m.t })));
   }
   renderTodayTotalTime();
@@ -2020,6 +2101,7 @@ function startWeekRefresh() {
     renderHeaderDate();
     if (paused()) renderSession(); // "Break · 6m so far"
     const today = getPkDateString(new Date(now()));
+    if (manualDay && manualDaysFor !== today) refreshManualDays();
     const due = Date.now() - weekLoadedAtMs > 60 * 60 * 1000 || (trackerWeek && trackerWeek.today !== today);
     // A failed load (offline) is tried again once a minute, not every tick.
     if (due && Date.now() - weekTriedAtMs > 60 * 1000) void loadTrackerWeek();
@@ -2031,12 +2113,17 @@ function stopWeekRefresh() {
   trackerWeek = null;
 }
 
-// What shows on hover: the exact active, idle and manual time.
-const tipHtml = (tip, parts) =>
-  `<span class="tt-pop" aria-hidden="true"><b>${tip}</b>${parts.map((p) => `<span><i style="background: ${p.color}"></i>${p.name}<em>${hm(p.min)}</em></span>`).join("")}</span>`;
+// What shows on hover, in the style of the portal's dashboard charts: hours
+// against the goal, then active, idle and manual with their share.
+const tipHtml = ({ label, tip, parts }) => {
+  const worked = parts.filter((p) => p.min > 0);
+  const bar = worked.length ? `<span class="tt-pop-bar">${worked.map((p) => `<span style="flex: ${p.min} 1 0; background: ${p.color}"></span>`).join("")}</span>` : "";
+  const rows = parts.map((p) => `<span class="tt-pop-row"><i style="background: ${p.color}"></i>${p.name}<em>${hm(p.min)}</em><span>${p.share.replace("<", "&lt;")}</span></span>`);
+  return `<span class="tt-pop" aria-hidden="true"><b>${label}</b><span>${tip}</span>${bar}${rows.join("")}</span>`;
+};
 const ringHtml = (r) => `
-  <div role="img" aria-label="${r.aria}" class="tt-tip" style="display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 8px 10px; border-radius: 14px; background: #141416; border: 1px solid ${r.cardBorder}">
-    ${tipHtml(r.tip, r.parts)}
+  <div role="img" aria-label="${r.aria.replaceAll("<", "&lt;")}" class="tt-tip" style="display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 8px 10px; border-radius: 14px; background: #141416; border: 1px solid ${r.cardBorder}">
+    ${tipHtml(r)}
     <span style="font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: #a1a1aa">${r.label}</span>
     <span style="position: relative; width: 98px; height: 98px">
       <svg viewBox="0 0 120 120" width="98" height="98" aria-hidden="true">
@@ -2050,8 +2137,8 @@ const ringHtml = (r) => `
       <span style="display: flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 600; color: ${r.subColor}">${r.met ? '<svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>' : ""}${r.sub}</span></span>
   </div>`;
 const dayHtml = (d) => `
-  <span role="listitem" aria-label="${d.aria}" class="tt-tip" style="display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 2px 5px; border-radius: 10px; background: ${d.bg}; border: 1px solid ${d.border}">
-    ${tipHtml(d.tip, d.parts)}
+  <span role="listitem" aria-label="${d.aria.replaceAll("<", "&lt;")}" class="tt-tip" style="display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 6px 2px 5px; border-radius: 10px; background: ${d.bg}; border: 1px solid ${d.border}">
+    ${tipHtml(d)}
     <span style="font-size: 11px; font-weight: 600; color: ${d.labelColor}">${d.label}</span>
     <span aria-hidden="true" style="display: flex; flex-direction: column-reverse; width: 12px; height: 26px; border-radius: 5px; background: ${d.track}; overflow: hidden">${d.fills.map((f) => `<span style="flex: none; height: ${f.height}; background: ${f.color}"></span>`).join("")}</span>
     <span style="font-size: 11px; color: ${d.valueColor}; white-space: nowrap">${d.value}</span>
@@ -2167,7 +2254,8 @@ function getPkDateString(date = new Date()) {
 // The last settings known are kept on this computer, so opening without
 // internet doesn't fall back to the defaults.
 async function startTrackerSettingsWatch(userId) {
-  stopTrackerSettingsWatch();
+  if (stopSettingsWatch) stopSettingsWatch();
+  stopSettingsWatch = null;
   const saved = await window.tracker.storeGet("trackerSettings");
   if (saved?.uid === userId) applyTrackerSettings({ ...TRACKER_SETTINGS_DEFAULTS, ...saved.settings });
   stopSettingsWatch = watchTrackerSettings(userId, (settings) => {
@@ -2201,6 +2289,7 @@ function applyTrackerSettings(next) {
   }
 
   if (!next.manualTimeAllowed) closeManualDialog();
+  if (manualDay) refreshManualDays();
   renderManualTime();
 }
 
@@ -2212,6 +2301,10 @@ function setManualEntries(date, entries) {
   manualEntries = entries
     .map((m) => ({ ...m, start: new Date(m.start), end: new Date(m.end), minutes: Math.round((m.end - m.start) / 60000), note: m.note || "" }))
     .sort((a, b) => a.start - b.start);
+  if (currentUser) {
+    const kept = manualEntries.map((m) => ({ id: m.id, start: m.start.getTime(), end: m.end.getTime(), note: m.note, ...(m.t ? { t: m.t } : {}) }));
+    void window.tracker.storeSet("manualToday", { uid: currentUser.uid, date, entries: kept });
+  }
   renderManualTime();
 }
 
@@ -2229,23 +2322,43 @@ function renderManualTime() {
   if (manualTimeValue) manualTimeValue.textContent = hm(todayManualMin());
   if (!show || !manualList) return;
 
-  // The sheet's "Added today" list.
-  document.getElementById("manual-entries").hidden = manualEntries.length === 0;
+  // The sheet's list: what was added to the chosen day.
+  const date = manualDay || getPkDateString(new Date(now()));
+  const entries = manualEntriesOn(date);
+  // While the portal is asked, a day with entries keeps a row for them, so
+  // nothing jumps when they arrive.
+  const waiting = !entries.length && manualOn.has(date) && manualPast.get(date)?.state === "asking";
+  document.getElementById("manual-entries").hidden = !entries.length && !waiting;
+  document.getElementById("manual-entries-title").textContent = isToday(date) ? "Added today" : `Added on ${shortDay(date)}`;
+  if (waiting) {
+    const row = document.createElement("span");
+    row.className = "manual-item manual-item-wait";
+    row.textContent = "…";
+    manualList.replaceChildren(row);
+    return;
+  }
   manualList.replaceChildren(
-    ...manualEntries.map((entry) => {
+    ...entries.map((entry) => {
       const item = document.createElement("span");
       item.className = "manual-item";
       const range = `${t12(minOfDay(entry.start.getTime()))} – ${t12(minOfDay(entry.end.getTime()))}`;
       const when = document.createElement("span");
       when.className = "manual-item-when";
       when.textContent = range;
+      const removing = unsent.removing.includes(entry.id);
       const note = document.createElement("span");
       note.className = "manual-item-note";
-      note.textContent = entry.note && entry.t ? entry.note : `Note · ${entry.note}`;
+      note.textContent = removing
+        ? sendFailed === "offline" || !navigator.onLine ? "Removes when you're online" : "Removing…"
+        : entry.note && entry.t ? entry.note : `Note · ${entry.note}`;
       note.title = entry.note;
       const dur = document.createElement("span");
       dur.className = "manual-item-dur";
       dur.textContent = hm(entry.minutes);
+      if (removing) {
+        item.append(when, note, dur);
+        return item;
+      }
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "manual-item-delete";
@@ -2259,19 +2372,181 @@ function renderManualTime() {
   );
 }
 
-// Today's date at the given "HH:MM" (local time).
-function todayAt(hhmm) {
-  const [h, m] = String(hhmm || "").split(":").map(Number);
-  if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
-  const date = new Date();
-  date.setHours(h, m, 0, 0);
-  return date;
+// ─── Which day manual time is for ───────────────────────────────────────────
+// Today and the 6 days before, or 2 weeks more for people an admin allowed. The
+// portal has the same limits (utils/personDay.ts) and refuses anything older.
+const MANUAL_DAYS = 7;
+const MANUAL_DAYS_PAST_WEEKS = 21;
+const LOW_DAY_MIN = 4 * 60; // a working day with less stands out
+let manualDay = null; // "2026-12-18" while the window is open
+let manualPage = 0; // weeks back
+let manualDaysFor = null; // the day that was today when the buttons were drawn
+let manualOpening = 0;
+const manualOn = new Set(); // days with manual time, to keep room for their list
+const manualHours = new Map(); // date -> whole minutes, rounded down like the portal's pages
+// date -> { state: "asking" | "known" | "unknown", entries, tracked, atMs }
+const manualPast = new Map();
+
+const isToday = (date) => date === getPkDateString(new Date(now()));
+const dateDaysAgo = (n) => new Date(Date.parse(getPkDateString(new Date(now()))) - n * 864e5).toISOString().slice(0, 10);
+const daysAgo = (date) => Math.round((Date.parse(getPkDateString(new Date(now()))) - Date.parse(date)) / 864e5);
+const manualDaysAllowed = () => (trackerSettings.manualPastWeeks ? MANUAL_DAYS_PAST_WEEKS : MANUAL_DAYS);
+const dayPart = (date, options) => new Intl.DateTimeFormat("en-GB", { ...options, timeZone: "UTC" }).format(new Date(date));
+const shortDay = (date) => `${dayPart(date, { weekday: "short" })} ${dayPart(date, { day: "numeric" })} ${dayPart(date, { month: "short" })}`;
+const dayName = (date) => (isToday(date) ? "today" : shortDay(date));
+const toManualEntry = (m) => ({ ...m, start: new Date(m.s), end: new Date(m.e), minutes: Math.round((m.e - m.s) / 60000), note: m.note || "" });
+
+// A past day's entries: the portal's, plus those still waiting to be sent.
+function manualEntriesOn(date) {
+  if (isToday(date)) return manualEntries;
+  const known = manualPast.get(date)?.entries || [];
+  const ids = new Set([...known.map((m) => m.id), ...unsent.removing]);
+  const waiting = unsent.manual.filter((m) => !m.removed && !ids.has(m.id) && getPkDateString(new Date(m.s)) === date);
+  return [...known, ...waiting].map(toManualEntry).sort((a, b) => a.start - b.start);
 }
 
-// Active time tracked on this computer today inside [s, e): manual time replaces it, so
-// nothing counts twice.
-function trackedActiveMsIn(s, e) {
-  return work ? work.activeBetween(s, e, now()) : 0;
+async function askPortalForDay(date) {
+  const user = currentUser;
+  try {
+    const res = await window.tracker.getTrackerDay(await user.getIdToken(), date);
+    return res?.ok && currentUser?.uid === user.uid ? res.day : null;
+  } catch (err) {
+    console.error("Failed to load the day:", err);
+    return null;
+  }
+}
+const noteManualOn = (date, ms) => (ms > 0 ? manualOn.add(date) : manualOn.delete(date));
+async function loadManualHours() {
+  const opening = manualOpening;
+  const answer = await askPortalForDay();
+  if (!answer || opening !== manualOpening) return;
+  for (const d of answer.days) {
+    manualHours.set(d.date, Math.floor(d.ms / 60000));
+    noteManualOn(d.date, d.manual);
+  }
+  renderManualDays();
+}
+async function loadManualDay(date) {
+  const opening = manualOpening;
+  const askedAt = Date.now();
+  if (manualPast.get(date)?.state !== "known") manualPast.set(date, { state: "asking", entries: [], tracked: [] });
+  renderManualDay();
+  const answer = await askPortalForDay(date);
+  if (opening !== manualOpening) return;
+  const was = manualPast.get(date);
+  if (answer && was?.atMs > askedAt) return loadManualDay(date); // it changed while being asked
+  if (answer) manualPast.set(date, { state: "known", entries: answer.entries, tracked: answer.tracked });
+  else if (was?.state === "asking") manualPast.set(date, { ...was, state: "unknown" });
+  renderManualDay();
+}
+
+// The portal answered for days other than today.
+function applyPastDays(result, today) {
+  const waiting = new Set((result.unsent?.manual || []).map((m) => m.id));
+  let inThisWeek = false;
+  for (const [date, d] of Object.entries(result.days || {})) {
+    if (date === today) continue;
+    manualHours.set(date, Math.floor((d.active + (d.idle || 0) + (d.manual || 0)) / 60000));
+    noteManualOn(date, d.manual);
+    const settled = unsent.manual.filter((m) => !waiting.has(m.id) && getPkDateString(new Date(m.s)) === date);
+    if (settled.length && trackerWeek?.days.some((x) => x.date === date)) inThisWeek = true;
+    const was = manualPast.get(date);
+    if (!was) continue;
+    const ids = new Set(d.manualEntries.map((m) => m.id));
+    const removed = was.entries.some((m) => !ids.has(m.id) && unsent.removing.includes(m.id));
+    manualPast.set(date, { ...was, entries: d.manualEntries, atMs: Date.now() });
+    if (!removed) continue;
+    showToast(`Manual time removed from ${shortDay(date)}`);
+    if (date === manualDay) void loadManualDay(date); // the tracked time it had replaced is back
+  }
+  if (manualDay) renderManualDays();
+  if (inThisWeek) void loadTrackerWeek();
+}
+
+function pickManualDay(date) {
+  manualDay = date;
+  manualPage = Math.floor(daysAgo(date) / 7);
+  renderManualDays();
+  if (!isToday(date) && !manualPast.has(date)) void loadManualDay(date);
+  else renderManualDay();
+}
+// The date or the person's limit changed while the window is open.
+function refreshManualDays() {
+  if (daysAgo(manualDay) >= manualDaysAllowed()) manualDay = dateDaysAgo(0);
+  pickManualDay(manualDay);
+}
+function renderManualDay() {
+  if (!manualDay) return;
+  const state = isToday(manualDay) ? "known" : manualPast.get(manualDay)?.state;
+  const box = document.getElementById("manual-unchecked");
+  box.hidden = state !== "unknown";
+  box.textContent = `Couldn't check ${shortDay(manualDay)}. You can still add time. Overlaps count once.`;
+  renderManualTime();
+  updateManualPreview();
+}
+
+const expectsHours = (date) => {
+  const label = dayPart(date, { weekday: "short" });
+  const inWeek = trackerWeek?.days.find((d) => d.date === date);
+  if (inWeek) return inWeek.goal > 0;
+  return trackerWeek?.required !== false && !["Sat", "Sun"].includes(label) && !trackerWeek?.days.find((d) => d.label === label)?.off;
+};
+function renderManualDays() {
+  if (!manualDay) return;
+  manualDaysFor = dateDaysAgo(0);
+  const pages = manualDaysAllowed() / 7;
+  manualPage = Math.min(manualPage, pages - 1);
+  const dates = [6, 5, 4, 3, 2, 1, 0].map((n) => dateDaysAgo(manualPage * 7 + n));
+  document.getElementById("manual-days-range").textContent = manualPage ? `${shortDay(dates[0])} – ${shortDay(dates[6])}` : "Last 7 days";
+  const earlier = document.getElementById("manual-earlier");
+  earlier.disabled = manualPage >= pages - 1;
+  earlier.title = trackerSettings.manualPastWeeks ? "" : "Ask your admin to allow past weeks";
+  document.getElementById("manual-later").disabled = manualPage === 0;
+  const box = document.getElementById("manual-days");
+  const focused = box.contains?.(document.activeElement) ? document.activeElement.dataset.date : null;
+  const buttons = dates.map((date) => {
+    const today = isToday(date);
+    const min = today ? todayTracked.min + todayManualMin() : manualHours.get(date);
+    const known = Number.isFinite(min);
+    const workday = expectsHours(date);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "manual-day";
+    button.dataset.date = date;
+    button.setAttribute("aria-pressed", String(date === manualDay));
+    button.setAttribute("aria-label", `${today ? "Today" : shortDay(date)}, ${known ? hm(min) : "hours unknown"}`);
+    const hours = document.createElement("span");
+    hours.textContent = known && (workday || min >= 1) ? hm(min) : "–";
+    if (known && workday && !today && min < LOW_DAY_MIN) hours.className = "low";
+    const number = document.createElement("b");
+    number.textContent = dayPart(date, { day: "numeric" });
+    button.append(today ? "Today" : dayPart(date, { weekday: "short" }), number, hours);
+    button.addEventListener("click", () => pickManualDay(date));
+    return button;
+  });
+  box.replaceChildren(...buttons);
+  if (focused) buttons.find((b) => b.dataset.date === focused)?.focus();
+}
+function turnManualPage(by) {
+  manualPage += by;
+  renderManualDays();
+}
+
+// The chosen day at the given "HH:MM" (local time).
+function manualAt(hhmm) {
+  const [h, m] = String(hhmm || "").split(":").map(Number);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
+  const [year, month, day] = (manualDay || dateDaysAgo(0)).split("-").map(Number);
+  return new Date(year, month - 1, day, h, m);
+}
+
+// Active and idle time inside [s, e): manual time replaces both, so nothing
+// counts twice. Today's is this computer's, a past day's is the portal's.
+function trackedMsIn(s, e) {
+  if (manualDay && !isToday(manualDay)) {
+    return (manualPast.get(manualDay)?.tracked || []).reduce((n, b) => n + Math.max(0, Math.min(e, b.e) - Math.max(s, b.s)), 0);
+  }
+  return work ? work.activeBetween(s, e, now()) + work.idleBetween(s, e, now()) : 0;
 }
 
 // The "For" list: a note, then the open tickets (the design's order).
@@ -2291,17 +2566,17 @@ function renderManualFor(defaultValue) {
 
 // What the sheet would add: { ok, error, len, overlap } (minutes).
 function manualCheck() {
-  const start = todayAt(manualFrom.value);
-  const end = todayAt(manualTo.value);
+  const start = manualAt(manualFrom.value);
+  const end = manualAt(manualTo.value);
   const nowMin = minOfDay(Date.now());
   if (!start || !end) return { error: "Pick when you started and finished." };
   const len = Math.round((end - start) / 60000);
   if (len <= 0) return { error: '"To" has to be after "From".' };
   if (end.getTime() > Date.now()) return { error: `Manual time can't go past now (${t12(nowMin)}).` };
-  const clash = manualEntries.find((x) => start < x.end && x.start < end);
+  const clash = manualEntriesOn(manualDay || dateDaysAgo(0)).find((x) => start < x.end && x.start < end && !unsent.removing.includes(x.id));
   if (clash) return { error: `Overlaps time you already added (${t12(minOfDay(clash.start.getTime()))} – ${t12(minOfDay(clash.end.getTime()))}).` };
   if (manualFor.value === "note" && !manualNote.value.trim()) return { error: "Add a short note so your admin knows what it was." };
-  const overlap = Math.round(trackedActiveMsIn(start.getTime(), end.getTime()) / 60000);
+  const overlap = Math.round(trackedMsIn(start.getTime(), end.getTime()) / 60000);
   return { ok: true, start, end, len, overlap };
 }
 
@@ -2309,14 +2584,15 @@ const INFO_ICON = "M10 9v5M10 6h.01M10 17.5a7.5 7.5 0 1 0 0-15 7.5 7.5 0 0 0 0 1
 const WARN_ICON = "M10 6v5M10 14h.01M10 17.5a7.5 7.5 0 1 0 0-15 7.5 7.5 0 0 0 0 15z";
 function updateManualPreview(message) {
   const c = manualCheck();
+  const day = dayName(manualDay || dateDaysAgo(0));
   const preview = document.getElementById("manual-preview");
   document.getElementById("manual-note-field").hidden = manualFor.value !== "note";
   const text = message
     ? message
     : c.ok
       ? c.overlap
-        ? `${hm(c.len)} of manual time. The tracker already has ${hm(c.overlap)} in that window, which this replaces, so today goes up by ${hm(c.len - c.overlap)}.`
-        : `Adds ${hm(c.len)} to today. Your admin sees it as manual time.`
+        ? `${hm(c.len)} of manual time. The tracker already has ${hm(c.overlap)} in that window, which this replaces, so ${day} goes up by ${hm(c.len - c.overlap)}.`
+        : `Adds ${hm(c.len)} to ${day}. Your admin sees it as manual time.`
       : c.error;
   const good = c.ok && !message;
   preview.style.background = good ? "rgba(59,130,246,0.1)" : "rgba(245,158,11,0.08)";
@@ -2327,7 +2603,7 @@ function updateManualPreview(message) {
   manualSave.style.background = c.ok ? "#3b82f6" : "#27272a";
   manualSave.style.color = c.ok ? "#ffffff" : "#71717a";
   manualSave.style.cursor = c.ok ? "pointer" : "not-allowed";
-  manualSave.textContent = c.ok ? `Add ${hm(c.len)}` : "Add time";
+  manualSave.textContent = c.ok ? `Add ${hm(c.len)}${day === "today" ? "" : ` to ${day}`}` : "Add time";
 }
 
 function openManualDialog() {
@@ -2335,20 +2611,29 @@ function openManualDialog() {
   manualForm.reset();
   manualSave.disabled = false;
   renderManualFor(selectedTicket && !isNote(selectedTicket) ? selectedTicket.id : "note");
-  renderManualTime();
-  updateManualPreview();
+  manualOpening++;
+  manualPast.clear();
+  pickManualDay(dateDaysAgo(0));
+  void loadManualHours();
   manualDialog.hidden = false;
   manualFrom.focus();
 }
 
 function closeManualDialog() {
   if (manualDialog) manualDialog.hidden = true;
+  manualDay = null;
 }
 
 // Saved here and sent like everything else, so it works without internet too.
 async function submitManualEntry(event) {
   event.preventDefault();
   if (!currentUser || !work || !trackerSettings.manualTimeAllowed) return;
+  const date = manualDay || dateDaysAgo(0);
+  if (daysAgo(date) >= manualDaysAllowed()) {
+    refreshManualDays();
+    updateManualPreview(`${shortDay(date)} is too far back now. Pick another day.`);
+    return;
+  }
   const c = manualCheck();
   if (!c.ok) {
     updateManualPreview();
@@ -2363,10 +2648,11 @@ async function submitManualEntry(event) {
     if (ticket) work.mention(now(), taskFor(ticket));
     saveWork();
     await queueManual("manual.added", { id: entry.id, s: entry.start, e: entry.end, note, ...(ticket ? { t: ticket.id } : {}) });
-    setManualEntries(getPkDateString(new Date(now())), [...manualEntries, entry]);
+    if (isToday(date)) setManualEntries(date, [...manualEntries, entry]);
     closeManualDialog();
     renderTodayTotalTime();
-    showToast(`Added ${hm(c.len - c.overlap)} to today`);
+    const offline = sendFailed === "offline" || !navigator.onLine;
+    showToast(offline ? "Saved. Sends when you're online" : `Added ${hm(c.len - c.overlap)} to ${dayName(date)}`);
   } catch (err) {
     console.error("Failed to add manual time:", err);
     updateManualPreview("Couldn't save. Try again.");
@@ -2386,11 +2672,17 @@ async function removeManualEntry(entry) {
   const range = `${t12(minOfDay(entry.start.getTime()))} – ${t12(minOfDay(entry.end.getTime()))}`;
   if (!window.confirm(`Remove ${range}?`)) return;
   try {
+    // Never sent: the portal's totals don't have it, so it can go at once.
+    // Otherwise it stays, as "Removing…", until the portal answers with the
+    // time it had replaced (applyAnswer): then today changes once.
+    const neverSent = unsent.adding.includes(entry.id) && !sending;
     await queueManual("manual.removed", { id: entry.id, s: entry.start.getTime() });
-    setManualEntries(manualDate, manualEntries.filter((x) => x.id !== entry.id));
+    if (neverSent) {
+      if (manualEntries.some((x) => x.id === entry.id)) setManualEntries(manualDate, manualEntries.filter((x) => x.id !== entry.id));
+      showToast("Manual time removed");
+    }
     renderTodayTotalTime();
     if (!manualDialog.hidden) updateManualPreview();
-    showToast("Manual time removed");
   } catch (err) {
     console.error("Failed to remove manual time:", err);
     showToast("Couldn't remove it. Try again.");
@@ -2401,6 +2693,8 @@ manualAddBtn?.addEventListener("click", openManualDialog);
 manualCancel?.addEventListener("click", closeManualDialog);
 document.getElementById("manual-close")?.addEventListener("click", closeManualDialog);
 document.getElementById("manual-backdrop")?.addEventListener("click", closeManualDialog);
+document.getElementById("manual-earlier")?.addEventListener("click", () => turnManualPage(1));
+document.getElementById("manual-later")?.addEventListener("click", () => turnManualPage(-1));
 manualForm?.addEventListener("submit", submitManualEntry);
 for (const el of [manualFrom, manualTo, manualNote]) el?.addEventListener("input", () => updateManualPreview());
 manualFor?.addEventListener("change", () => updateManualPreview());
