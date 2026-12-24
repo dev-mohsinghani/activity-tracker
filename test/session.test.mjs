@@ -538,6 +538,81 @@ test("S: on: ended just before midnight and still at the computer: no new day ye
   assert.equal(app.state().status, "stopped");
 });
 
+test("S: on: at the computer at night, nothing starts before 6 AM; from 6 AM it does", async () => {
+  for (const ended of [true, false]) {
+    for (const restarted of [true, false]) {
+      const what = `${ended ? "after End" : "cut off"}, ${restarted ? "restarted" : "left on"}`;
+      let app = ended ? await workedAndEnded(autoStartOn()) : await begin(at(15, 9), autoStartOn());
+      if (!ended) await advance(1 * H, { working: true });
+      fb.autoPick = false;
+      if (restarted) app = await openOn(at(16, 1, 11));
+      else {
+        await advance(at(16, 1, 11) - Date.now(), { working: false });
+        fb.week = weekAt(at(16, 1, 11));
+      }
+      await advance(at(16, 5, 59) - Date.now(), { working: true });
+      assert.equal(app.state().status, "stopped", what);
+      assert.equal(day(at(16, 5)).active, 0, what);
+      assert.deepEqual(fb.notes ?? [], [], what);
+      await advance(2 * MIN, { working: true });
+      assert.equal(app.state().status, "running", what);
+      assert.equal(app.els["still-ticket"].hidden, false, what);
+      await app.click("end-btn");
+      assert.match(blocks().at(-1), /^a 06:00-/, what);
+      assert.deepEqual(fb.portal.refused, [], what);
+    }
+  }
+});
+
+test("S: on: work past midnight goes on, and the morning after it still starts", async () => {
+  for (const byHand of [false, true]) {
+    let app;
+    if (byHand) {
+      await workedAndEnded(autoStartOn());
+      app = await openOn(at(16, 0, 10));
+      await pick(TICKETS[0]);
+      await app.click("start-btn");
+    } else {
+      app = await begin(at(15, 22), autoStartOn());
+      await advance(130 * MIN, { working: true });
+      fb.week = weekAt(at(16, 0, 10));
+    }
+    assert.equal(app.state().status, "running");
+    assert.equal(app.els["still-ticket"].hidden, true, "not asked at midnight");
+    await advance(20 * MIN, { working: true });
+    await app.click("end-btn");
+    fb.autoPick = false;
+    await advance(1 * H, { working: true });
+    assert.equal(app.state().status, "stopped", "End means the evening is over");
+    sleep(at(16, 10));
+    await advance(1 * MIN, { working: true });
+    assert.equal(app.state().status, "running", "10 AM is a new day");
+    await app.click("end-btn");
+    await advance(6 * H, { working: true });
+    assert.equal(app.state().status, "stopped", "once a day");
+    near(mins(day(at(16, 9)).active), byHand ? 21 : 31, 1, "the hours stay on their own calendar day");
+  }
+});
+
+test("S: on: at the computer on a weekend night: nothing until Monday morning", async () => {
+  await begin(at(18, 9), autoStartOn());
+  await advance(1 * H, { working: true });
+  fb.autoPick = false;
+  for (const ms of [at(19, 23, 30), at(20, 1), at(20, 9), at(21, 1)]) {
+    assert.equal((await openOn(ms)).state().status, "stopped", new Date(ms).toString());
+  }
+  assert.equal((await openOn(at(21, 9))).state().status, "running");
+});
+
+test("S: turned on at night: starts that morning", async () => {
+  await workedAndEnded();
+  const app = await openOn(at(16, 1));
+  await app.click("auto-start-btn");
+  await advance(1 * H, { working: true });
+  assert.equal(app.state().status, "stopped");
+  assert.equal((await openOn(at(16, 9))).state().status, "running");
+});
+
 test("S: on: not on a day off, a holiday or leave; a half day's leave is a working day", async () => {
   for (const [today, status] of [[{ off: true, goal: 0 }, "stopped"], [{ holiday: "Eid", goal: 0 }, "stopped"], [{ leave: "Annual leave", goal: 0 }, "stopped"], [{ leave: "Half day (morning)", goal: 240 }, "running"]]) {
     await workedAndEnded(autoStartOn());

@@ -1381,8 +1381,8 @@ async function personIsHere() {
 }
 
 // Work that stopped by itself (sleep, a shutdown, a crash, an update) goes on
-// at the next input. On a new day only with auto-start on, on a working day;
-// otherwise the day waits for Start.
+// at the next input. On a new day only with auto-start on, on a working day
+// from 6 AM; otherwise the day waits for Start.
 let askingForDay = false;
 async function checkPresence({ here = false } = {}) {
   if (!work?.state.away || restoring || askingForDay) return;
@@ -1390,6 +1390,7 @@ async function checkPresence({ here = false } = {}) {
   const newDay = log.awaySinceEarlierDay(now());
   if (newDay && !autoStartOn()) return waitForStart();
   if (!here && !(await personIsHere())) return;
+  if (newDay && beforeDayStarts()) return waitForStart();
   if (newDay) {
     askingForDay = true;
     const goesOn = await isWorkday().finally(() => (askingForDay = false));
@@ -1426,6 +1427,16 @@ function sayStarted() {
 // ─── Auto-start (the switch in the account menu) ────────────────────────────
 // Off until someone turns it on, on this computer, for themselves. On: each
 // working day starts on their last ticket at the first input, also after End.
+// Never before 6 AM: someone at the computer at night isn't starting their day.
+const DAY_STARTS_HOUR = 6;
+const beforeDayStarts = () => new Date(now()).getHours() < DAY_STARTS_HOUR;
+// Work until 1 AM belongs to the evening before, or the morning wouldn't start.
+// For auto-start only: hours stay on their own calendar day.
+function workDay(ms) {
+  const d = new Date(ms);
+  if (d.getHours() < DAY_STARTS_HOUR) d.setDate(d.getDate() - 1);
+  return dayKey(d.getTime());
+}
 let autoStart = null; // { uid, since }: turned on that day, so from the next one
 let lastWork = null; // { uid, day, ticket }: the last day with work, and on what
 // Ended this recently (just before midnight, say): the day isn't new yet.
@@ -1443,14 +1454,14 @@ function renderAutoStart() {
 }
 $("auto-start-btn").addEventListener("click", () => {
   if (!currentUser) return;
-  autoStart = autoStartOn() ? null : { uid: currentUser.uid, since: dayKey(now()) };
+  autoStart = autoStartOn() ? null : { uid: currentUser.uid, since: workDay(now()) };
   void window.tracker.storeSet("autoStart", autoStart);
   renderAutoStart();
 });
 
 function rememberLastWork() {
   if (!working() || work.state.away || !selectedTicket) return;
-  const day = dayKey(now());
+  const day = workDay(now());
   if (lastWork?.uid === currentUser.uid && lastWork.day === day && lastWork.ticket.id === selectedTicket.id) return;
   lastWork = { uid: currentUser.uid, day, ticket: { ...selectedTicket } };
   void window.tracker.storeSet("lastWork", lastWork);
@@ -1474,8 +1485,9 @@ async function isWorkday() {
 let autoStartTried = ""; // the day it was tried: a missing permission isn't asked for again and again
 async function startNewDay() {
   if (!work || working() || restoring || askingForDay || startBtn.disabled || noteDraft || !autoStartOn() || !lastWork) return;
+  if (beforeDayStarts()) return;
   const log = work;
-  const today = dayKey(now());
+  const today = workDay(now());
   if (autoStartTried === today || autoStart.since === today || lastWork.day === today) return;
   if (now() - (log.state.endedAt || 0) < REST_MS || !(await personIsHere())) return;
   if (askingForDay) return;
