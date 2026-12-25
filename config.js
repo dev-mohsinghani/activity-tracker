@@ -13,13 +13,12 @@ const PROD_FIREBASE = {
 
 // The Dev build ("Activity Tracker Dev"): the Dev Firebase project.
 const DEV_FIREBASE = {
-  apiKey: "AIzaSyDZi7ARPwDvj9Ea5w7ZNTlFPxeH5FqRl2w",
-  authDomain: "employee-management-12704.firebaseapp.com",
-  projectId: "employee-management-12704",
-  storageBucket: "employee-management-12704.appspot.com",
-  messagingSenderId: "931937473525",
-  appId: "1:931937473525:web:7f61897c30eba34f9c06bc",
-  measurementId: "G-RKXRLW222Q",
+  apiKey: "AIzaSyC9HpZEtkQ13w2O5CE39R3Os53q_gzcTHM",
+  authDomain: "inciter-portal-dev.firebaseapp.com",
+  projectId: "inciter-portal-dev",
+  storageBucket: "inciter-portal-dev.firebasestorage.app",
+  messagingSenderId: "489941590050",
+  appId: "1:489941590050:web:b51c5ad39178890684aa7b",
 };
 
 export const IS_DEV_BUILD = FLAVOR === "dev";
