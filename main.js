@@ -606,7 +606,6 @@ function enableAutoLaunch() {
       enabled: true,
       path: process.execPath,
       args: [],
-      openAsHidden: false,
     });
   } catch (error) {
     console.error("Failed to enable auto-launch on startup:", error);
