@@ -42,6 +42,8 @@ asar: true
 npmRebuild: false
 buildDependenciesFromSource: false
 
+afterPack: scripts/mac-minimum.cjs
+
 win:
   target:
     - nsis
@@ -71,6 +73,10 @@ mac:
   # helper, not these. Without this the universal merge stops on them.
   x64ArchFiles: "Contents/Resources/app.asar.unpacked/node_modules/{active-win,get-windows}/**/*.node"
   icon: assets/icon.icns
+  minimumSystemVersion: "13.0"
+  extendInfo:
+    # Electron asks for this line on macOS 14.2+ before it captures the screen.
+    NSAudioCaptureUsageDescription: Activity Tracker takes screenshots only. It doesn't record sound.
   # Hardened runtime enforces library validation, which makes the app refuse to
   # spawn/load the ad-hoc-signed active-win native helper (node_modules/active-win/main
   # and its Swift dylibs) — breaking active-app/window detection ("Unknown activity").
