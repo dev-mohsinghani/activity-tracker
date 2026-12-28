@@ -42,6 +42,9 @@ const { PictureStore } = require("./pictureStore.js");
 
 const store = new Store();
 const isDev = !app.isPackaged;
+// Developer tools could change what the tracker sends, so the app people
+// install doesn't have them. The Dev build and `npm start` do.
+const HAS_DEV_TOOLS = IS_DEV_BUILD || isDev;
 
 let mainWindow = null;
 let tray = null;
@@ -493,6 +496,7 @@ function createWindow() {
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
+      devTools: HAS_DEV_TOOLS,
       // Hidden or covered, the timer, idle check and screenshots go on.
       backgroundThrottling: false,
       preload: path.join(__dirname, "preload.js"),
@@ -519,6 +523,20 @@ function createWindow() {
 function createMenu() {
   const quit = { label: "Quit Activity Tracker", accelerator: "CmdOrCtrl+Q", click: quitByPerson };
   const isMac = process.platform === "darwin";
+  // The usual View menu without its developer tools item.
+  const view = {
+    label: "View",
+    submenu: [
+      { role: "reload" },
+      { role: "forceReload" },
+      { type: "separator" },
+      { role: "resetZoom" },
+      { role: "zoomIn" },
+      { role: "zoomOut" },
+      { type: "separator" },
+      { role: "togglefullscreen" },
+    ],
+  };
   Menu.setApplicationMenu(
     Menu.buildFromTemplate([
       isMac
@@ -528,7 +546,7 @@ function createMenu() {
           }
         : { label: "File", submenu: [{ role: "close" }, { type: "separator" }, quit] },
       { role: "editMenu" },
-      { role: "viewMenu" },
+      HAS_DEV_TOOLS ? { role: "viewMenu" } : view,
       { role: "windowMenu" },
     ]),
   );
