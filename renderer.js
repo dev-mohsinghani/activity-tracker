@@ -2,7 +2,6 @@ import {
   loginUser,
   logoutUser,
   onAuthChange,
-  endOldSession,
   TRACKER_SETTINGS_DEFAULTS,
   watchTrackerSettings,
 } from "./firebase.js";
@@ -182,7 +181,6 @@ async function sendOnce(alive) {
   const user = currentUser;
   if (!user) return { ok: true };
   const offline = { ok: false, code: "offline" };
-  if (!(await closeOldSession(user.uid))) return offline;
   if (!(await checkClock())) return offline;
   let result = offline;
   for (const fresh of [false, true]) {
@@ -1153,7 +1151,6 @@ async function restoreWork(uid) {
     await window.tracker.queueAdd(saved.uid, theirs.take());
   }
   const mine = make(uid, saved);
-  await adoptOldSession(uid, mine);
   if (clockChecked) {
     // Times noted before the app closed, with the clock still unchecked.
     mine.shift(lastDiff);
@@ -1171,63 +1168,6 @@ async function restoreWork(uid) {
   // Today's entries, so they (and one still being removed) are there without internet.
   const mineToday = await window.tracker.storeGet("manualToday");
   if (mineToday?.uid === uid && mineToday.date === getPkDateString(new Date(now()))) setManualEntries(mineToday.date, mineToday.entries);
-}
-
-// ─── The day of the update ──────────────────────────────────────────────────
-// A tracker up to 1.0.12 that was cut off left an open session in Firestore.
-// It's ended there the way that tracker would have, and nothing new is sent
-// before that's done: the portal brings the old part in with the first event.
-const OLD_KEYS = [
-  "sessionId", "sessionStartTime", "sessionStartedAtMs", "sessionUserId", "sessionElapsedMs", "sessionIdleMs",
-  "sessionPaused", "sessionPersistedAtMs", "sessionSegments", "pendingSessionEndAtMs", "workStartedDay",
-];
-let oldSession = null; // { uid, id, data }
-
-async function adoptOldSession(uid, log) {
-  const [id, owner, startedAt, savedAt, pendingEnd, segments, wasPaused, elapsed, idle, adopted] = await Promise.all(
-    ["sessionId", "sessionUserId", "sessionStartedAtMs", "sessionPersistedAtMs", "pendingSessionEndAtMs", "sessionSegments", "sessionPaused", "sessionElapsedMs", "sessionIdleMs", "oldSessionAdopted"].map((k) => window.tracker.storeGet(k)),
-  );
-  oldSession = null;
-  if (!id || owner !== uid || !Number(startedAt)) return;
-  const start = Number(startedAt);
-  // Sessions ended at 23:59:59 of the day they started.
-  const lastMoment = dayStart(start + 36 * 3600e3 - (start - dayStart(start))) - 1;
-  const end = Math.min(...[Number(savedAt), Number(pendingEnd), lastMoment].filter((x) => x > start), lastMoment);
-  const blocks = [...(segments?.log || []), ...(segments?.open ? [{ ...segments.open, e: end }] : [])]
-    .filter((b) => b.s < end)
-    .map((b) => ({ ...b, e: Math.min(b.e, end) }))
-    .filter((b) => b.e > b.s);
-  const seconds = (k) => Math.floor(blocks.filter((b) => b.k === k).reduce((n, b) => n + (b.e - b.s), 0) / 1000);
-  const idleS = blocks.length ? seconds("i") : Math.floor((Number(idle) || 0) / 1000);
-  oldSession = {
-    uid,
-    id,
-    data: {
-      startTime: new Date(start),
-      endTime: new Date(end),
-      duration: blocks.length ? seconds("a") : Math.max(0, Math.floor((Number(elapsed) || 0) / 1000) - idleS),
-      idleTime: idleS,
-      ...(blocks.length ? { segments: blocks } : {}),
-    },
-  };
-  if (adopted === id) return;
-  log.adopt(end, !!wasPaused);
-  await window.tracker.storeSet("work", log.state);
-  await window.tracker.storeSet("oldSessionAdopted", id);
-}
-
-async function closeOldSession(uid) {
-  if (!oldSession || oldSession.uid !== uid) return true;
-  const { id, data } = oldSession;
-  // Offline, Firestore's write waits without an answer: try again later.
-  const done = await withTimeout(endOldSession(id, data).then(() => true), 15000, false).catch((err) => {
-    console.error("Failed to end the old session:", err);
-    return false;
-  });
-  if (!done) return false;
-  for (const key of OLD_KEYS) await window.tracker.storeSet(key, null);
-  oldSession = null;
-  return true;
 }
 
 // The form's Sign in button and Enter in either field.
