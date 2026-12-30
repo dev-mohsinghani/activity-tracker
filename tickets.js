@@ -111,7 +111,7 @@ export function rememberNote(list, note, uid, day) {
 
 export const isNote = (task) => task?.type === "note";
 
-// What the session keeps about a ticket: sessions/{id}.tasks[<linear id>].
+// What the portal is told about a ticket.
 // Taken when it is picked, so the portal shows the status it had that day.
 // A note keeps only its text.
 export function taskSnapshot(ticket, atMs) {
