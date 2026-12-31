@@ -24,11 +24,6 @@ const fb = () => globalThis.__fb;
 export async function loginUser() {}
 export async function logoutUser() { fb().signedOut = true; await fb().authCb(null); }
 export function onAuthChange(cb) { fb().authCb = cb; return () => {}; }
-export function endOldSession(id, data) {
-  if (fb().offline) return new Promise(() => {}); // Firestore waits for the internet
-  fb().ended = { id, ...data };
-  return Promise.resolve();
-}
 export const TRACKER_SETTINGS_DEFAULTS = Object.freeze({ manualTimeAllowed: false, manualPastWeeks: false, screenshotIntervalMin: 10, idleThresholdMin: 15 });
 export function watchTrackerSettings(userId, onChange) {
   fb().settingsCb = onChange;
@@ -932,31 +927,21 @@ test("D: someone else signs in while the first one's work was left running: it's
   near(mins(day(at(15, 9)).active), 60, 1, "active");
 });
 
-test("D: the day of the update: the old session is ended the old way first, then the work goes on", async () => {
-  reset({ offline: true });
+test("D: what a tracker up to 1.0.12 left on this computer changes nothing", async () => {
+  reset();
   const s0 = at(15, 9);
   for (const [k, v] of Object.entries({
     sessionId: "old1", sessionUserId: "u1", sessionStartTime: s0, sessionStartedAtMs: s0, sessionPersistedAtMs: at(15, 11), sessionElapsedMs: 0, sessionIdleMs: 20 * MIN,
-    sessionSegments: { log: [{ k: "a", s: s0, e: at(15, 10) }, { k: "i", s: at(15, 10), e: at(15, 10, 20) }], open: { k: "a", s: at(15, 10, 20) } },
+    sessionSegments: { log: [{ k: "a", s: s0, e: at(15, 10) }], open: { k: "a", s: at(15, 10, 20) } },
     selectedTicket: { uid: "u1", ...TICKETS[0], pickedDay: "2026-09-15" },
   })) fb.store.set(k, v);
   fb.lastInputMs = at(15, 11, 10);
   const app = await launch(at(15, 11, 10));
-  assert.equal(app.state().status, "running", "it goes on by itself");
-  await advance(5 * MIN, { working: true });
-  assert.equal(fb.portal.events.length, 0);
-  await app.online();
+  assert.notEqual(app.state().status, "running", "it waits for Start");
+  await app.click("start-btn");
   await advance(6 * MIN, { working: true });
-  assert.equal(fb.ended.id, "old1");
-  assert.equal(fb.ended.endTime.getTime(), at(15, 11));
-  assert.deepEqual([fb.ended.duration, fb.ended.idleTime], [100 * 60, 20 * 60]);
-  assert.equal(fb.store.get("sessionId"), undefined);
   await app.click("end-btn");
-  assert.deepEqual(blocks(), ["a 11:10-11:21 iss-218"], "only what's new is sent as events");
-  // The next launch has nothing old left to do.
-  fb.ended = null;
-  await launch(at(15, 12));
-  assert.equal(fb.ended, null);
+  assert.deepEqual(blocks(), ["a 11:10-11:16 iss-218"]);
 });
 
 // ─── E: screenshots ─────────────────────────────────────────────────────────

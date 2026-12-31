@@ -11,7 +11,6 @@ import {
 import {
   initializeFirestore,
   doc,
-  updateDoc,
   onSnapshot,
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { firebaseConfig } from "./config.js";
@@ -55,18 +54,6 @@ export function logoutUser() {
 
 export function onAuthChange(callback) {
   return onAuthStateChanged(auth, callback);
-}
-
-// Trackers up to 1.0.12 wrote sessions here themselves. Only for the day
-// someone updates: ends the session such a tracker left open, as it would have.
-// A session that's gone, or that this person may not change, needs no ending.
-export async function endOldSession(sessionId, data) {
-  try {
-    await updateDoc(doc(db, "sessions", sessionId), { ...data, status: "ended" });
-  } catch (error) {
-    if (!["not-found", "permission-denied"].includes(error?.code)) throw error;
-    console.error("The old session couldn't be ended:", error);
-  }
 }
 
 // ─── Tracker settings (set by admins in the portal) ─────────────────────────

@@ -306,12 +306,6 @@ export function createWorkLog({ uid, saved, device, app, newId }) {
       };
     },
 
-    // The day of the update: a tracker before this one left its work running
-    // (or paused) at atMs. That part is saved the old way; this goes on from it.
-    adopt(atMs, paused) {
-      Object.assign(w, emptyWork(uid), { status: paused ? "paused" : "running", away: !paused, from: atMs, seen: atMs, pausedAt: paused ? atMs : null });
-    },
-
     // After the app starts: whatever was running stopped when it was last
     // saved, however short the break.
     reopen(now) {

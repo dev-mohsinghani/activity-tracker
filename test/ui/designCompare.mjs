@@ -91,7 +91,6 @@ export function onAuthChange(cb) {
   setTimeout(() => cb(S().signedOut ? null : { uid: "u1", email: S().user.toLowerCase() + "@example.com", displayName: S().user, metadata: {}, getIdToken: async () => "token" }), 0);
   return () => {};
 }
-export async function endOldSession() {}
 export const TRACKER_SETTINGS_DEFAULTS = Object.freeze({ manualTimeAllowed: false, screenshotIntervalMin: 10, idleThresholdMin: 15 });
 export function watchTrackerSettings(uid, cb) { setTimeout(() => cb({ manualTimeAllowed: S().manualAllowed, screenshotIntervalMin: 30, idleThresholdMin: 15 }), 0); return () => {}; }
 `;
